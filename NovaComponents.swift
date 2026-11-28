@@ -1,5 +1,7 @@
 import SwiftUI
 import UIKit
+import CoreImage
+import CoreImage.CIFilterBuiltins
 
 struct DynamicBackdrop: View {
     let artwork: UIImage?

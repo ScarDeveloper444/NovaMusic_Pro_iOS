@@ -28,7 +28,7 @@ final class MusicLibrary: ObservableObject {
     private let indexURL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         .appendingPathComponent("nova-library.json")
 
-    static var musicFolder: URL {
+    nonisolated static var musicFolder: URL {
         let folder = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("NovaAudio", isDirectory: true)
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -74,7 +74,7 @@ final class MusicLibrary: ObservableObject {
                 let title = await metadataString(.commonIdentifierTitle)
                     ?? source.deletingPathExtension().lastPathComponent
                 let artist = await metadataString(.commonIdentifierArtist) ?? "Artista desconocido"
-                let album = await metadataString(.commonIdentifierAlbum) ?? "Álbum desconocido"
+                let album = await metadataString(.commonIdentifierAlbumName) ?? "Álbum desconocido"
 
                 var artworkData: Data?
                 if let item = AVMetadataItem.metadataItems(
