@@ -1,91 +1,455 @@
 import SwiftUI
 
+enum LibrarySection: String, CaseIterable, Identifiable {
+    case all = "Todas"
+    case favorites = "Favoritas"
+    case playlists = "Playlists"
+    var id: String { rawValue }
+}
+
 struct LibraryScreen: View {
     @EnvironmentObject private var library: MusicLibrary
-    let onPlay: (Track) -> Void
-    @State private var query = ""
+    @EnvironmentObject private var player: MusicPlayer
+    let onPlay: (Track, [Track]) -> Void
 
-    private var filtered: [Track] {
-        guard !query.isEmpty else { return library.tracks }
-        return library.tracks.filter {
-            $0.title.localizedCaseInsensitiveContains(query) ||
-            $0.artist.localizedCaseInsensitiveContains(query) ||
-            $0.album.localizedCaseInsensitiveContains(query)
-        }
+    @State private var query = ""
+    @State private var section: LibrarySection = .all
+    @State private var sortOrder: LibrarySortOrder = .recent
+    @State private var editingTrack: Track?
+    @State private var playlistPickerTrack: Track?
+    @State private var selectedPlaylistID: UUID?
+    @State private var showNewPlaylistAlert = false
+    @State private var newPlaylistName = ""
+    @State private var renamingPlaylist: Playlist?
+    @State private var renameText = ""
+
+    private var filteredTracks: [Track] {
+        library.sortedTracks(
+            filterFavorites: section == .favorites,
+            sortOrder: sortOrder,
+            query: query
+        )
+    }
+
+    private var filteredPlaylists: [Playlist] {
+        guard !query.isEmpty else { return library.playlists }
+        return library.playlists.filter { $0.name.localizedCaseInsensitiveContains(query) }
     }
 
     var body: some View {
-        VStack(spacing: 18) {
+        VStack(spacing: 14) {
             HStack {
                 Image(systemName: "magnifyingglass").foregroundStyle(.white.opacity(0.55))
-                TextField("Buscar en tu música...", text: $query)
+                TextField(section == .playlists ? "Buscar playlists..." : "Buscar en tu música...", text: $query)
                     .font(.system(size: 14))
+                if !query.isEmpty {
+                    Button { query = "" } label: {
+                        Image(systemName: "xmark.circle.fill").foregroundStyle(.white.opacity(0.45))
+                    }
+                    .buttonStyle(.plain)
+                }
             }
-            .padding(14)
+            .padding(13)
             .background(.ultraThinMaterial, in: Capsule())
             .overlay(Capsule().stroke(.white.opacity(0.12), lineWidth: 1))
 
+            HStack(spacing: 8) {
+                ForEach(LibrarySection.allCases) { item in
+                    Button {
+                        withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) {
+                            section = item
+                        }
+                    } label: {
+                        Text(item.rawValue)
+                            .font(.system(size: 12, weight: section == item ? .bold : .medium))
+                            .foregroundStyle(section == item ? Color.white : Color.white.opacity(0.6))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 9)
+                            .background(
+                                section == item ? Color.white.opacity(0.16) : Color.white.opacity(0.05),
+                                in: Capsule()
+                            )
+                            .overlay(Capsule().stroke(.white.opacity(section == item ? 0.25 : 0.08), lineWidth: 1))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            if section == .playlists {
+                playlistsContent
+            } else {
+                tracksContent
+            }
+        }
+        .padding(.horizontal, 22)
+        .padding(.top, 14)
+        .sheet(item: $editingTrack) { track in
+            TrackMetadataSheet(track: track)
+        }
+        .sheet(item: $playlistPickerTrack) { track in
+            PlaylistPickerSheet(track: track)
+        }
+        .sheet(isPresented: Binding(
+            get: { selectedPlaylistID != nil },
+            set: { if !$0 { selectedPlaylistID = nil } }
+        )) {
+            if let pid = selectedPlaylistID {
+                PlaylistDetailSheet(playlistID: pid, onPlay: onPlay)
+            }
+        }
+        .alert("Nueva playlist", isPresented: $showNewPlaylistAlert) {
+            TextField("Nombre de la playlist", text: $newPlaylistName)
+            Button("Cancelar", role: .cancel) { newPlaylistName = "" }
+            Button("Crear") {
+                library.createPlaylist(name: newPlaylistName)
+                newPlaylistName = ""
+            }
+        }
+        .alert("Renombrar playlist", isPresented: Binding(
+            get: { renamingPlaylist != nil },
+            set: { if !$0 { renamingPlaylist = nil } }
+        )) {
+            TextField("Nuevo nombre", text: $renameText)
+            Button("Cancelar", role: .cancel) { renamingPlaylist = nil }
+            Button("Guardar") {
+                if let playlist = renamingPlaylist {
+                    library.renamePlaylist(playlist, to: renameText)
+                }
+                renamingPlaylist = nil
+            }
+        }
+    }
+
+    private var tracksContent: some View {
+        VStack(spacing: 12) {
             HStack {
-                Text("CANCIONES")
+                Text(section == .favorites ? "FAVORITAS" : "CANCIONES")
+                    .font(.system(size: 10, weight: .bold))
+                    .tracking(2.2)
+                    .foregroundStyle(.white.opacity(0.55))
+
+                Text("• \(filteredTracks.count)")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.5))
+
+                Spacer()
+
+                Menu {
+                    ForEach(LibrarySortOrder.allCases) { order in
+                        Button {
+                            sortOrder = order
+                        } label: {
+                            if sortOrder == order {
+                                Label(order.rawValue, systemImage: "checkmark")
+                            } else {
+                                Text(order.rawValue)
+                            }
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "arrow.up.arrow.down")
+                        Text(sortOrder.rawValue)
+                    }
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.75))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(.white.opacity(0.08), in: Capsule())
+                }
+            }
+
+            if !filteredTracks.isEmpty {
+                HStack(spacing: 10) {
+                    Button {
+                        player.playAll(filteredTracks, shuffled: false)
+                    } label: {
+                        Label("Reproducir", systemImage: "play.fill")
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundStyle(.white)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 10)
+                            .background(.white.opacity(0.12), in: Capsule())
+                            .overlay(Capsule().stroke(.white.opacity(0.16), lineWidth: 1))
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        player.playAll(filteredTracks, shuffled: true)
+                    } label: {
+                        Label("Aleatorio", systemImage: "shuffle")
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundStyle(.white)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 10)
+                            .background(Color(red: 0.48, green: 0.30, blue: 0.85).opacity(0.55), in: Capsule())
+                            .overlay(Capsule().stroke(.white.opacity(0.18), lineWidth: 1))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            if filteredTracks.isEmpty {
+                Spacer()
+                ContentUnavailableView(
+                    section == .favorites ? "Sin canciones favoritas" : "Tu biblioteca está vacía",
+                    systemImage: section == .favorites ? "heart" : "music.note.list",
+                    description: Text(section == .favorites
+                        ? "Toca el corazón en cualquier canción para guardarla aquí."
+                        : "Añade archivos de audio (MP3, M4A, FLAC, WAV) para verlos aquí.")
+                )
+                .foregroundStyle(.white)
+                Spacer()
+            } else {
+                ScrollView(showsIndicators: false) {
+                    LazyVStack(spacing: 9) {
+                        ForEach(filteredTracks) { track in
+                            TrackRow(
+                                track: track,
+                                isCurrent: player.currentTrack?.id == track.id,
+                                isPlaying: player.isPlaying && player.currentTrack?.id == track.id,
+                                onTap: { onPlay(track, filteredTracks) },
+                                onPlayNext: {
+                                    player.playNext(track)
+                                    library.importMessage = "Se reproducirá a continuación."
+                                },
+                                onEnqueue: {
+                                    player.enqueue(track)
+                                    library.importMessage = "Añadida a la cola."
+                                },
+                                onToggleFavorite: { library.toggleFavorite(track) },
+                                onAddToPlaylist: { playlistPickerTrack = track },
+                                onEdit: { editingTrack = track },
+                                onDelete: { library.remove(track) }
+                            )
+                        }
+                    }
+                    .padding(.bottom, 12)
+                }
+            }
+        }
+    }
+
+    private var playlistsContent: some View {
+        VStack(spacing: 12) {
+            HStack {
+                Text("PLAYLISTS")
                     .font(.system(size: 10, weight: .bold))
                     .tracking(2.2)
                     .foregroundStyle(.white.opacity(0.55))
                 Spacer()
-                Text("\(filtered.count) pistas")
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(.white.opacity(0.55))
+                Button {
+                    newPlaylistName = ""
+                    showNewPlaylistAlert = true
+                } label: {
+                    Label("Nueva", systemImage: "plus")
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .background(Color(red: 0.48, green: 0.30, blue: 0.85).opacity(0.65), in: Capsule())
+                        .overlay(Capsule().stroke(.white.opacity(0.2), lineWidth: 1))
+                }
+                .buttonStyle(.plain)
             }
 
-            if filtered.isEmpty {
+            if filteredPlaylists.isEmpty {
+                Spacer()
                 ContentUnavailableView(
-                    "Tu biblioteca está vacía",
-                    systemImage: "music.note.list",
-                    description: Text("Añade archivos MP3 para verlos aquí.")
+                    "Sin playlists",
+                    systemImage: "music.note.house",
+                    description: Text("Crea tu primera playlist para organizar tu música.")
                 )
                 .foregroundStyle(.white)
+                Spacer()
             } else {
                 ScrollView(showsIndicators: false) {
-                    LazyVStack(spacing: 9) {
-                        ForEach(filtered) { track in
-                            Button { onPlay(track) } label: {
+                    LazyVStack(spacing: 10) {
+                        ForEach(filteredPlaylists) { playlist in
+                            let playlistTracks = library.tracks(in: playlist)
+                            Button {
+                                selectedPlaylistID = playlist.id
+                            } label: {
                                 HStack(spacing: 13) {
-                                    trackArtwork(track)
+                                    playlistCover(tracks: playlistTracks)
                                         .frame(width: 54, height: 54)
                                         .clipShape(RoundedRectangle(cornerRadius: 12))
                                     VStack(alignment: .leading, spacing: 4) {
-                                        Text(track.title)
-                                            .font(.system(size: 14, weight: .semibold))
+                                        Text(playlist.name)
+                                            .font(.system(size: 15, weight: .semibold))
                                             .foregroundStyle(.white)
                                             .lineLimit(1)
-                                        Text(track.artist)
+                                        Text("\(playlistTracks.count) canciones")
                                             .font(.system(size: 12))
                                             .foregroundStyle(.white.opacity(0.58))
-                                            .lineLimit(1)
                                     }
                                     Spacer()
-                                    Image(systemName: "ellipsis")
-                                        .foregroundStyle(.white.opacity(0.55))
+                                    Menu {
+                                        Button {
+                                            if !playlistTracks.isEmpty {
+                                                player.playAll(playlistTracks, shuffled: false)
+                                            }
+                                        } label: {
+                                            Label("Reproducir", systemImage: "play.fill")
+                                        }
+                                        .disabled(playlistTracks.isEmpty)
+
+                                        Button {
+                                            if !playlistTracks.isEmpty {
+                                                player.playAll(playlistTracks, shuffled: true)
+                                            }
+                                        } label: {
+                                            Label("Reproducir en aleatorio", systemImage: "shuffle")
+                                        }
+                                        .disabled(playlistTracks.isEmpty)
+
+                                        Button {
+                                            renameText = playlist.name
+                                            renamingPlaylist = playlist
+                                        } label: {
+                                            Label("Renombrar", systemImage: "pencil")
+                                        }
+
+                                        Button(role: .destructive) {
+                                            library.deletePlaylist(playlist)
+                                        } label: {
+                                            Label("Eliminar playlist", systemImage: "trash")
+                                        }
+                                    } label: {
+                                        Image(systemName: "ellipsis")
+                                            .foregroundStyle(.white.opacity(0.65))
+                                            .frame(width: 34, height: 34)
+                                            .contentShape(Rectangle())
+                                    }
                                 }
                                 .padding(10)
-                                .background(.white.opacity(0.055), in: RoundedRectangle(cornerRadius: 17))
+                                .background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 17))
+                                .overlay(RoundedRectangle(cornerRadius: 17).stroke(.white.opacity(0.08), lineWidth: 1))
                             }
                             .buttonStyle(.plain)
-                            .contextMenu {
-                                Button(role: .destructive) { library.remove(track) } label: {
-                                    Label("Eliminar canción", systemImage: "trash")
-                                }
-                            }
                         }
                     }
+                    .padding(.bottom, 12)
                 }
             }
-            Spacer(minLength: 0)
         }
-        .padding(.horizontal, 22)
-        .padding(.top, 18)
     }
 
-    @ViewBuilder private func trackArtwork(_ track: Track) -> some View {
+    @ViewBuilder private func playlistCover(tracks: [Track]) -> some View {
+        if let artwork = tracks.first?.artwork {
+            Image(uiImage: artwork).resizable().scaledToFill()
+        } else {
+            LinearGradient(colors: [.purple, .indigo], startPoint: .topLeading, endPoint: .bottomTrailing)
+                .overlay(Image(systemName: "music.note.list").foregroundStyle(.white))
+        }
+    }
+}
+
+struct TrackRow: View {
+    let track: Track
+    let isCurrent: Bool
+    let isPlaying: Bool
+    let onTap: () -> Void
+    let onPlayNext: () -> Void
+    let onEnqueue: () -> Void
+    let onToggleFavorite: () -> Void
+    let onAddToPlaylist: () -> Void
+    let onEdit: () -> Void
+    let onDelete: () -> Void
+
+    var body: some View {
+        HStack(spacing: 13) {
+            Button(action: onTap) {
+                HStack(spacing: 13) {
+                    trackArtwork
+                        .frame(width: 54, height: 54)
+                        .clipShape(RoundedRectangle(cornerRadius: 12))
+                        .overlay {
+                            if isCurrent {
+                                RoundedRectangle(cornerRadius: 12)
+                                    .fill(.black.opacity(0.42))
+                                Image(systemName: isPlaying ? "waveform" : "pause.fill")
+                                    .font(.system(size: 16, weight: .bold))
+                                    .foregroundStyle(.white)
+                            }
+                        }
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 6) {
+                            Text(track.title)
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(isCurrent ? Color(red: 0.78, green: 0.65, blue: 1.0) : Color.white)
+                                .lineLimit(1)
+                            if track.isFavorite {
+                                Image(systemName: "heart.fill")
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(.pink)
+                            }
+                        }
+                        Text("\(track.artist) • \(novaFormatTime(track.duration))")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.white.opacity(0.58))
+                            .lineLimit(1)
+                    }
+                    Spacer()
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            Menu {
+                Button(action: onTap) {
+                    Label("Reproducir ahora", systemImage: "play.fill")
+                }
+                Button(action: onPlayNext) {
+                    Label("Reproducir a continuación", systemImage: "text.insert")
+                }
+                Button(action: onEnqueue) {
+                    Label("Añadir a la cola", systemImage: "text.append")
+                }
+                Button(action: onAddToPlaylist) {
+                    Label("Añadir a playlist", systemImage: "music.note.list")
+                }
+                Button(action: onToggleFavorite) {
+                    Label(track.isFavorite ? "Quitar de favoritas" : "Marcar favorita",
+                          systemImage: track.isFavorite ? "heart.slash" : "heart")
+                }
+                Button(action: onEdit) {
+                    Label("Editar información", systemImage: "pencil")
+                }
+                Divider()
+                Button(role: .destructive, action: onDelete) {
+                    Label("Eliminar canción", systemImage: "trash")
+                }
+            } label: {
+                Image(systemName: "ellipsis")
+                    .foregroundStyle(.white.opacity(0.6))
+                    .frame(width: 34, height: 34)
+                    .contentShape(Rectangle())
+            }
+        }
+        .padding(10)
+        .background(isCurrent ? Color.white.opacity(0.11) : Color.white.opacity(0.055),
+                    in: RoundedRectangle(cornerRadius: 17))
+        .overlay(
+            RoundedRectangle(cornerRadius: 17)
+                .stroke(isCurrent ? Color(red: 0.72, green: 0.56, blue: 1.0).opacity(0.45) : Color.clear, lineWidth: 1)
+        )
+        .contextMenu {
+            Button(action: onTap) { Label("Reproducir ahora", systemImage: "play.fill") }
+            Button(action: onPlayNext) { Label("Reproducir a continuación", systemImage: "text.insert") }
+            Button(action: onEnqueue) { Label("Añadir a la cola", systemImage: "text.append") }
+            Button(action: onAddToPlaylist) { Label("Añadir a playlist", systemImage: "music.note.list") }
+            Button(action: onToggleFavorite) {
+                Label(track.isFavorite ? "Quitar de favoritas" : "Marcar favorita",
+                      systemImage: track.isFavorite ? "heart.slash" : "heart")
+            }
+            Button(action: onEdit) { Label("Editar información", systemImage: "pencil") }
+            Button(role: .destructive, action: onDelete) { Label("Eliminar canción", systemImage: "trash") }
+        }
+    }
+
+    @ViewBuilder private var trackArtwork: some View {
         if let image = track.artwork {
             Image(uiImage: image).resizable().scaledToFill()
         } else {
@@ -100,21 +464,24 @@ struct ImportScreen: View {
     let onImport: () -> Void
 
     var body: some View {
-        VStack(spacing: 22) {
+        VStack(spacing: 20) {
             Spacer()
             Image(systemName: "waveform.badge.plus")
                 .font(.system(size: 48, weight: .light))
                 .foregroundStyle(.white)
                 .symbolEffect(.pulse, options: .repeating)
+
             Text("Tu música vive aquí.")
                 .font(.system(size: 25, weight: .bold, design: .rounded))
-            Text("Añade tus archivos MP3 desde Archivos.\nNova los guardará en este iPhone.")
+
+            Text("Importa MP3, M4A, AAC, WAV o FLAC desde Archivos.\nTambién puedes usar «Abrir en Nova» desde cualquier app.")
                 .font(.system(size: 14))
                 .multilineTextAlignment(.center)
-                .foregroundStyle(.white.opacity(0.65))
+                .foregroundStyle(.white.opacity(0.68))
                 .lineSpacing(5)
+
             Button(action: onImport) {
-                Label(library.isImporting ? "Importando..." : "Seleccionar archivos MP3",
+                Label(library.isImporting ? "Importando..." : "Seleccionar archivos de audio",
                       systemImage: "plus")
                     .font(.system(size: 15, weight: .bold))
                     .frame(maxWidth: .infinity)
@@ -124,45 +491,206 @@ struct ImportScreen: View {
                     .shadow(color: .purple.opacity(0.35), radius: 22, y: 9)
             }
             .disabled(library.isImporting)
+
+            Button {
+                Task { await library.scanDocumentsDropFolder() }
+            } label: {
+                Label("Escanear carpeta Nova en Archivos", systemImage: "folder.badge.gearshape")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.85))
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 13)
+                    .background(.ultraThinMaterial, in: Capsule())
+                    .overlay(Capsule().stroke(.white.opacity(0.16), lineWidth: 1))
+            }
+            .buttonStyle(.plain)
+
             Spacer()
-            Text("Solo archivos MP3 seleccionados por ti")
+            Text("Archivos 100% locales • Sin cuentas ni límites")
                 .font(.system(size: 11, weight: .medium))
                 .foregroundStyle(.white.opacity(0.45))
-                .padding(.bottom, 24)
+                .padding(.bottom, 20)
         }
         .padding(.horizontal, 28)
     }
 }
 
 struct SettingsScreen: View {
+    @EnvironmentObject private var player: MusicPlayer
+    @EnvironmentObject private var library: MusicLibrary
+
+    private let rates: [Float] = [0.75, 1.0, 1.25, 1.5, 2.0]
+    private let timerMinutes = [15, 30, 45, 60]
+
     var body: some View {
-        VStack(spacing: 12) {
-            settingsRow("Diseño dinámico", detail: "Colores según la portada", icon: "sparkles")
-            settingsRow("Audio", detail: "Reproducción local MP3", icon: "waveform")
-            settingsRow("Privacidad", detail: "Tu música permanece en el iPhone", icon: "lock.shield")
-            settingsRow("Nova", detail: "Versión inicial", icon: "info.circle")
-            Spacer()
+        ScrollView(showsIndicators: false) {
+            VStack(spacing: 14) {
+                // Sleep timer
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 12) {
+                        iconBadge("moon.zzz.fill")
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("Temporizador de apagado")
+                                .font(.system(size: 14, weight: .semibold))
+                            Text(sleepTimerLabel)
+                                .font(.system(size: 11))
+                                .foregroundStyle(.white.opacity(0.58))
+                        }
+                        Spacer()
+                        if player.sleepTimerRemaining != nil {
+                            Button("Cancelar") {
+                                player.setSleepTimer(minutes: nil)
+                            }
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundStyle(.pink)
+                        }
+                    }
+
+                    HStack(spacing: 8) {
+                        ForEach(timerMinutes, id: \.self) { mins in
+                            Button {
+                                player.setSleepTimer(minutes: mins)
+                                UISelectionFeedbackGenerator().selectionChanged()
+                            } label: {
+                                Text("\(mins)m")
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 8)
+                                    .background(.white.opacity(0.08), in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+                .novaCard()
+
+                // Playback rate
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 12) {
+                        iconBadge("speedometer")
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("Velocidad de reproducción")
+                                .font(.system(size: 14, weight: .semibold))
+                            Text("Actual: \(String(format: "%.2gx", player.playbackRate))")
+                                .font(.system(size: 11))
+                                .foregroundStyle(.white.opacity(0.58))
+                        }
+                        Spacer()
+                    }
+                    HStack(spacing: 8) {
+                        ForEach(rates, id: \.self) { rate in
+                            let selected = abs(player.playbackRate - rate) < 0.01
+                            Button {
+                                player.setPlaybackRate(rate)
+                                UISelectionFeedbackGenerator().selectionChanged()
+                            } label: {
+                                Text("\(String(format: "%.2gx", rate))")
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 8)
+                                    .background(selected ? Color(red: 0.48, green: 0.30, blue: 0.85).opacity(0.65) : Color.white.opacity(0.08), in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+                .novaCard()
+
+                // Headphones disconnect toggle
+                HStack(spacing: 12) {
+                    iconBadge("headphones")
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Pausar al desconectar")
+                            .font(.system(size: 14, weight: .semibold))
+                        Text("Detiene el audio al quitar auriculares")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.white.opacity(0.58))
+                    }
+                    Spacer()
+                    Toggle("", isOn: $player.pauseOnRouteDisconnect)
+                        .labelsHidden()
+                        .tint(.purple)
+                }
+                .novaCard()
+
+                // Storage & Maintenance
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack(spacing: 12) {
+                        iconBadge("internaldrive")
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("Almacenamiento local")
+                                .font(.system(size: 14, weight: .semibold))
+                            Text("\(library.tracks.count) pistas • \(library.playlists.count) playlists • \(library.totalStorageFormatted())")
+                                .font(.system(size: 11))
+                                .foregroundStyle(.white.opacity(0.58))
+                        }
+                        Spacer()
+                    }
+                    HStack(spacing: 10) {
+                        Button {
+                            Task { await library.scanDocumentsDropFolder() }
+                        } label: {
+                            Text("Escanear carpeta")
+                                .font(.system(size: 12, weight: .semibold))
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 10)
+                                .background(.white.opacity(0.09), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+
+                        Button {
+                            library.clearArtworkMemoryAndOrphans()
+                        } label: {
+                            Text("Optimizar caché")
+                                .font(.system(size: 12, weight: .semibold))
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 10)
+                                .background(.white.opacity(0.09), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .novaCard()
+
+                // About
+                HStack(spacing: 12) {
+                    iconBadge("sparkles")
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("NovaMusic Pro")
+                            .font(.system(size: 14, weight: .semibold))
+                        Text("Versión 1.1 • Audio local MP3, M4A, WAV, FLAC, AAC")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.white.opacity(0.58))
+                    }
+                    Spacer()
+                }
+                .novaCard()
+            }
+            .padding(.horizontal, 22)
+            .padding(.top, 14)
+            .padding(.bottom, 20)
         }
-        .padding(.horizontal, 22)
-        .padding(.top, 20)
     }
 
-    private func settingsRow(_ title: String, detail: String, icon: String) -> some View {
-        HStack(spacing: 14) {
-            Image(systemName: icon)
-                .font(.system(size: 18))
-                .frame(width: 42, height: 42)
-                .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 13))
-            VStack(alignment: .leading, spacing: 4) {
-                Text(title).font(.system(size: 14, weight: .semibold))
-                Text(detail).font(.system(size: 11)).foregroundStyle(.white.opacity(0.55))
-            }
-            Spacer()
-            Image(systemName: "chevron.right").font(.system(size: 11, weight: .bold)).foregroundStyle(.white.opacity(0.4))
-        }
-        .padding(13)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 18))
-        .overlay(RoundedRectangle(cornerRadius: 18).stroke(.white.opacity(0.1), lineWidth: 1))
+    private var sleepTimerLabel: String {
+        guard let remaining = player.sleepTimerRemaining else { return "Desactivado" }
+        return "Se detendrá en \(novaFormatTime(remaining))"
+    }
+
+    private func iconBadge(_ systemName: String) -> some View {
+        Image(systemName: systemName)
+            .font(.system(size: 17))
+            .frame(width: 40, height: 40)
+            .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
+    }
+}
+
+private extension View {
+    func novaCard() -> some View {
+        self
+            .padding(14)
+            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 18))
+            .overlay(RoundedRectangle(cornerRadius: 18).stroke(.white.opacity(0.1), lineWidth: 1))
     }
 }
 
@@ -171,37 +699,512 @@ struct NowPlayingScreen: View {
     @EnvironmentObject private var library: MusicLibrary
     @Environment(\.dismiss) private var dismiss
 
+    @State private var showQueue = false
+    @State private var showPlaylistPicker = false
+    @State private var showMetadataEditor = false
+
     var body: some View {
         ZStack {
-            DynamicBackdrop(artwork: player.currentTrack?.artwork).ignoresSafeArea()
-            VStack(spacing: 25) {
+            DynamicBackdrop(artwork: player.currentTrack?.artwork, trackID: player.currentTrack?.id)
+                .ignoresSafeArea()
+
+            VStack(spacing: 20) {
                 Capsule().fill(.white.opacity(0.28)).frame(width: 38, height: 5).padding(.top, 12)
+
                 HStack {
-                    Button { dismiss() } label: { Image(systemName: "chevron.down").font(.system(size: 18, weight: .semibold)) }
+                    Button { dismiss() } label: {
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 18, weight: .semibold))
+                            .frame(width: 36, height: 36)
+                    }
                     Spacer()
-                    Text("REPRODUCIENDO AHORA").font(.system(size: 10, weight: .bold)).tracking(2)
+                    Text("REPRODUCIENDO AHORA")
+                        .font(.system(size: 10, weight: .bold))
+                        .tracking(2)
                     Spacer()
-                    Image(systemName: "ellipsis").font(.system(size: 18, weight: .semibold))
+                    if let track = player.currentTrack {
+                        Menu {
+                            Button { showQueue = true } label: {
+                                Label("Ver cola de reproducción", systemImage: "list.bullet")
+                            }
+                            Button { showPlaylistPicker = true } label: {
+                                Label("Añadir a playlist", systemImage: "music.note.list")
+                            }
+                            Button { library.toggleFavorite(track) } label: {
+                                Label(track.isFavorite ? "Quitar de favoritas" : "Marcar favorita",
+                                      systemImage: track.isFavorite ? "heart.slash" : "heart")
+                            }
+                            Button { showMetadataEditor = true } label: {
+                                Label("Editar información", systemImage: "pencil")
+                            }
+                        } label: {
+                            Image(systemName: "ellipsis")
+                                .font(.system(size: 18, weight: .semibold))
+                                .frame(width: 36, height: 36)
+                        }
+                    } else {
+                        Color.clear.frame(width: 36, height: 36)
+                    }
                 }
-                .foregroundStyle(.white.opacity(0.8))
-                .padding(.horizontal, 26)
+                .foregroundStyle(.white.opacity(0.85))
+                .padding(.horizontal, 22)
 
                 Spacer(minLength: 0)
+
                 if let track = player.currentTrack {
-                    AlbumCoverCard(track: track, width: 290)
-                        .scaleEffect(1.04)
+                    AlbumCoverCard(track: track, width: 280)
+                        .scaleEffect(1.03)
                         .shadow(color: .black.opacity(0.35), radius: 35, y: 20)
-                    VStack(spacing: 6) {
-                        Text(track.title).font(.system(size: 24, weight: .bold, design: .rounded)).lineLimit(1)
-                        Text(track.artist).font(.system(size: 15)).foregroundStyle(.white.opacity(0.65))
+
+                    HStack(alignment: .center) {
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text(track.title)
+                                .font(.system(size: 22, weight: .bold, design: .rounded))
+                                .lineLimit(1)
+                            Text("\(track.artist) • \(track.album)")
+                                .font(.system(size: 14))
+                                .foregroundStyle(.white.opacity(0.65))
+                                .lineLimit(1)
+                        }
+                        Spacer()
+                        Button {
+                            library.toggleFavorite(track)
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        } label: {
+                            Image(systemName: track.isFavorite ? "heart.fill" : "heart")
+                                .font(.system(size: 23))
+                                .foregroundStyle(track.isFavorite ? Color.pink : Color.white.opacity(0.85))
+                                .symbolEffect(.bounce, value: track.isFavorite)
+                                .frame(width: 40, height: 40)
+                        }
+                        .buttonStyle(.plain)
                     }
-                    .padding(.horizontal, 25)
-                    PlaybackControls().padding(.horizontal, 28)
+                    .padding(.horizontal, 28)
+
+                    PlaybackControls()
+                        .padding(.horizontal, 28)
+
+                    HStack(spacing: 14) {
+                        Button { showQueue = true } label: {
+                            Label("Cola (\(player.queue.count))", systemImage: "list.bullet")
+                                .font(.system(size: 12, weight: .semibold))
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 9)
+                                .background(.ultraThinMaterial, in: Capsule())
+                                .overlay(Capsule().stroke(.white.opacity(0.15), lineWidth: 1))
+                        }
+                        .buttonStyle(.plain)
+
+                        Menu {
+                            ForEach([Float(0.75), 1.0, 1.25, 1.5, 2.0], id: \.self) { rate in
+                                Button("\(String(format: "%.2gx", rate))") {
+                                    player.setPlaybackRate(rate)
+                                }
+                            }
+                        } label: {
+                            Label("\(String(format: "%.2gx", player.playbackRate))", systemImage: "speedometer")
+                                .font(.system(size: 12, weight: .semibold))
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 9)
+                                .background(.ultraThinMaterial, in: Capsule())
+                                .overlay(Capsule().stroke(.white.opacity(0.15), lineWidth: 1))
+                        }
+
+                        Menu {
+                            Button("15 minutos") { player.setSleepTimer(minutes: 15) }
+                            Button("30 minutos") { player.setSleepTimer(minutes: 30) }
+                            Button("45 minutos") { player.setSleepTimer(minutes: 45) }
+                            Button("60 minutos") { player.setSleepTimer(minutes: 60) }
+                            if player.sleepTimerRemaining != nil {
+                                Divider()
+                                Button("Desactivar", role: .destructive) { player.setSleepTimer(minutes: nil) }
+                            }
+                        } label: {
+                            Label(
+                                player.sleepTimerRemaining.map { novaFormatTime($0) } ?? "Timer",
+                                systemImage: "moon.zzz"
+                            )
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(player.sleepTimerRemaining != nil ? Color(red: 0.78, green: 0.65, blue: 1.0) : Color.white)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 9)
+                            .background(.ultraThinMaterial, in: Capsule())
+                            .overlay(Capsule().stroke(.white.opacity(0.15), lineWidth: 1))
+                        }
+                    }
+                    .foregroundStyle(.white)
+                    .padding(.bottom, 12)
                 } else {
-                    Text("Selecciona una canción").foregroundStyle(.white.opacity(0.7))
+                    Text("Selecciona una canción")
+                        .foregroundStyle(.white.opacity(0.7))
                 }
+
                 Spacer(minLength: 0)
             }
         }
+        .sheet(isPresented: $showQueue) {
+            QueueSheet()
+        }
+        .sheet(isPresented: $showPlaylistPicker) {
+            if let track = player.currentTrack {
+                PlaylistPickerSheet(track: track)
+            }
+        }
+        .sheet(isPresented: $showMetadataEditor) {
+            if let track = player.currentTrack {
+                TrackMetadataSheet(track: track)
+            }
+        }
+    }
+}
+
+struct QueueSheet: View {
+    @EnvironmentObject private var player: MusicPlayer
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            List {
+                ForEach(Array(player.queue.enumerated()), id: \.element.id) { index, item in
+                    let isCurrent = (index == player.currentQueueIndex)
+                    Button {
+                        player.jumpToQueueIndex(index)
+                    } label: {
+                        HStack(spacing: 12) {
+                            Group {
+                                if let art = item.track.artwork {
+                                    Image(uiImage: art).resizable().scaledToFill()
+                                } else {
+                                    RoundedRectangle(cornerRadius: 8).fill(.purple.gradient)
+                                        .overlay(Image(systemName: "music.note").foregroundStyle(.white))
+                                }
+                            }
+                            .frame(width: 44, height: 44)
+                            .clipShape(RoundedRectangle(cornerRadius: 8))
+
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(item.track.title)
+                                    .font(.system(size: 14, weight: isCurrent ? .bold : .medium))
+                                    .foregroundStyle(isCurrent ? Color(red: 0.78, green: 0.65, blue: 1.0) : Color.white)
+                                    .lineLimit(1)
+                                Text(item.track.artist)
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(.white.opacity(0.6))
+                                    .lineLimit(1)
+                            }
+                            Spacer()
+                            if isCurrent {
+                                Image(systemName: "waveform")
+                                    .foregroundStyle(Color(red: 0.78, green: 0.65, blue: 1.0))
+                            }
+                        }
+                    }
+                    .listRowBackground(Color.white.opacity(isCurrent ? 0.12 : 0.04))
+                }
+                .onDelete { offsets in
+                    player.removeFromQueue(at: offsets)
+                }
+                .onMove { source, destination in
+                    player.moveQueue(from: source, to: destination)
+                }
+            }
+            .scrollContentBackground(.hidden)
+            .background(Color(red: 0.04, green: 0.05, blue: 0.11).ignoresSafeArea())
+            .navigationTitle("Cola (\(player.queue.count))")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("Cerrar") { dismiss() }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    HStack {
+                        if player.queue.count > 1 {
+                            Button("Limpiar") { player.clearUpNext() }
+                                .foregroundStyle(.pink)
+                        }
+                        EditButton()
+                    }
+                }
+            }
+        }
+        .preferredColorScheme(.dark)
+    }
+}
+
+struct TrackMetadataSheet: View {
+    @EnvironmentObject private var library: MusicLibrary
+    @Environment(\.dismiss) private var dismiss
+
+    let track: Track
+    @State private var title: String
+    @State private var artist: String
+    @State private var album: String
+
+    init(track: Track) {
+        self.track = track
+        _title = State(initialValue: track.title)
+        _artist = State(initialValue: track.artist)
+        _album = State(initialValue: track.album)
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Detalles de la pista") {
+                    TextField("Título", text: $title)
+                    TextField("Artista", text: $artist)
+                    TextField("Álbum", text: $album)
+                }
+                Section("Archivo") {
+                    LabeledContent("Duración", value: novaFormatTime(track.duration))
+                    LabeledContent("Reproducciones", value: "\(track.playCount)")
+                }
+            }
+            .navigationTitle("Editar información")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancelar") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Guardar") {
+                        library.updateMetadata(for: track.id, title: title, artist: artist, album: album)
+                        dismiss()
+                    }
+                    .fontWeight(.bold)
+                }
+            }
+        }
+        .preferredColorScheme(.dark)
+    }
+}
+
+struct PlaylistPickerSheet: View {
+    @EnvironmentObject private var library: MusicLibrary
+    @Environment(\.dismiss) private var dismiss
+
+    let track: Track
+    @State private var newName = ""
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section("Crear playlist con esta canción") {
+                    HStack {
+                        TextField("Nombre de nueva playlist", text: $newName)
+                        Button("Crear") {
+                            library.createPlaylist(name: newName, initialTrack: track)
+                            library.importMessage = "Añadida a \(newName)."
+                            dismiss()
+                        }
+                        .disabled(newName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                }
+
+                if !library.playlists.isEmpty {
+                    Section("Tus playlists") {
+                        ForEach(library.playlists) { playlist in
+                            let alreadyIn = playlist.trackIDs.contains(track.id)
+                            Button {
+                                library.addTrack(track, to: playlist)
+                                library.importMessage = "Añadida a \(playlist.name)."
+                                dismiss()
+                            } label: {
+                                HStack {
+                                    Text(playlist.name)
+                                        .foregroundStyle(.white)
+                                    Spacer()
+                                    if alreadyIn {
+                                        Image(systemName: "checkmark.circle.fill")
+                                            .foregroundStyle(.purple)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle("Añadir a playlist")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cerrar") { dismiss() }
+                }
+            }
+        }
+        .preferredColorScheme(.dark)
+    }
+}
+
+struct PlaylistDetailSheet: View {
+    @EnvironmentObject private var library: MusicLibrary
+    @EnvironmentObject private var player: MusicPlayer
+    @Environment(\.dismiss) private var dismiss
+
+    let playlistID: UUID
+    let onPlay: (Track, [Track]) -> Void
+    @State private var showAddTracks = false
+
+    private var playlist: Playlist? {
+        library.playlists.first(where: { $0.id == playlistID })
+    }
+
+    private var playlistTracks: [Track] {
+        guard let playlist else { return [] }
+        return library.tracks(in: playlist)
+    }
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if let playlist {
+                    List {
+                        if !playlistTracks.isEmpty {
+                            Section {
+                                HStack(spacing: 12) {
+                                    Button {
+                                        player.playAll(playlistTracks, shuffled: false)
+                                        dismiss()
+                                    } label: {
+                                        Label("Reproducir", systemImage: "play.fill")
+                                            .frame(maxWidth: .infinity)
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .tint(.purple)
+
+                                    Button {
+                                        player.playAll(playlistTracks, shuffled: true)
+                                        dismiss()
+                                    } label: {
+                                        Label("Aleatorio", systemImage: "shuffle")
+                                            .frame(maxWidth: .infinity)
+                                    }
+                                    .buttonStyle(.bordered)
+                                }
+                            }
+                            .listRowBackground(Color.clear)
+                        }
+
+                        Section("Canciones (\(playlistTracks.count))") {
+                            if playlistTracks.isEmpty {
+                                Text("Esta playlist aún está vacía. Toca + para añadir canciones.")
+                                    .foregroundStyle(.white.opacity(0.6))
+                            } else {
+                                ForEach(playlistTracks) { track in
+                                    Button {
+                                        onPlay(track, playlistTracks)
+                                        dismiss()
+                                    } label: {
+                                        HStack(spacing: 12) {
+                                            Group {
+                                                if let art = track.artwork {
+                                                    Image(uiImage: art).resizable().scaledToFill()
+                                                } else {
+                                                    RoundedRectangle(cornerRadius: 8).fill(.purple.gradient)
+                                                        .overlay(Image(systemName: "music.note").foregroundStyle(.white))
+                                                }
+                                            }
+                                            .frame(width: 44, height: 44)
+                                            .clipShape(RoundedRectangle(cornerRadius: 8))
+
+                                            VStack(alignment: .leading, spacing: 3) {
+                                                Text(track.title)
+                                                    .font(.system(size: 14, weight: .semibold))
+                                                    .foregroundStyle(.white)
+                                                    .lineLimit(1)
+                                                Text(track.artist)
+                                                    .font(.system(size: 12))
+                                                    .foregroundStyle(.white.opacity(0.6))
+                                                    .lineLimit(1)
+                                            }
+                                            Spacer()
+                                            Text(novaFormatTime(track.duration))
+                                                .font(.system(size: 11))
+                                                .foregroundStyle(.white.opacity(0.5))
+                                        }
+                                    }
+                                    .swipeActions {
+                                        Button(role: .destructive) {
+                                            library.removeTrack(track.id, from: playlist)
+                                        } label: {
+                                            Label("Quitar", systemImage: "trash")
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .navigationTitle(playlist.name)
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .topBarLeading) {
+                            Button("Cerrar") { dismiss() }
+                        }
+                        ToolbarItem(placement: .topBarTrailing) {
+                            Button {
+                                showAddTracks = true
+                            } label: {
+                                Image(systemName: "plus")
+                            }
+                        }
+                    }
+                    .sheet(isPresented: $showAddTracks) {
+                        AddTracksToPlaylistSheet(playlist: playlist)
+                    }
+                } else {
+                    Text("Playlist no encontrada")
+                }
+            }
+        }
+        .preferredColorScheme(.dark)
+    }
+}
+
+struct AddTracksToPlaylistSheet: View {
+    @EnvironmentObject private var library: MusicLibrary
+    @Environment(\.dismiss) private var dismiss
+
+    let playlist: Playlist
+
+    private var currentPlaylist: Playlist {
+        library.playlists.first(where: { $0.id == playlist.id }) ?? playlist
+    }
+
+    var body: some View {
+        NavigationStack {
+            List(library.tracks) { track in
+                let isIn = currentPlaylist.trackIDs.contains(track.id)
+                Button {
+                    if isIn {
+                        library.removeTrack(track.id, from: currentPlaylist)
+                    } else {
+                        library.addTrack(track, to: currentPlaylist)
+                    }
+                } label: {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(track.title)
+                                .foregroundStyle(.white)
+                                .lineLimit(1)
+                            Text(track.artist)
+                                .font(.caption)
+                                .foregroundStyle(.white.opacity(0.6))
+                                .lineLimit(1)
+                        }
+                        Spacer()
+                        Image(systemName: isIn ? "checkmark.circle.fill" : "plus.circle")
+                            .foregroundStyle(isIn ? Color.purple : Color.white.opacity(0.6))
+                    }
+                }
+            }
+            .navigationTitle("Añadir canciones")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Listo") { dismiss() }
+                }
+            }
+        }
+        .preferredColorScheme(.dark)
     }
 }

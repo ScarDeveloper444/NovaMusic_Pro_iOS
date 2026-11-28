@@ -5,6 +5,9 @@ on:
     branches: [ main ]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: macos-15
@@ -45,10 +48,7 @@ jobs:
           echo "✅ IPA created successfully"
           ls -la NovaMusic.ipa
         else
-          echo "Archive contents:"
-          find build/NovaMusic.xcarchive -type d -maxdepth 4 2>/dev/null || echo "No archive found"
-          echo "❌ Build failed - checking for .app in alternative locations"
-          find build -name "*.app" -type d 2>/dev/null
+          echo "❌ Build failed"
           exit 1
         fi
 
@@ -58,3 +58,13 @@ jobs:
         name: NovaMusic-IPA
         path: build/NovaMusic.ipa
         retention-days: 90
+
+    - name: Publish GitHub Release
+      env:
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      run: |
+        TAG="v1.1-build-${{ github.run_number }}"
+        gh release create "$TAG" build/NovaMusic.ipa \
+          --title "NovaMusic Pro $TAG" \
+          --notes "Compilación automática de NovaMusic Pro iOS (IPA sin firmar para sideloading)." \
+          --latest

@@ -11,6 +11,14 @@ struct NovaMusicApp: App {
                 .environmentObject(library)
                 .environmentObject(player)
                 .preferredColorScheme(.dark)
+                .onOpenURL { url in
+                    Task {
+                        await library.importFiles([url])
+                    }
+                }
+                .task {
+                    await library.scanDocumentsDropFolder()
+                }
         }
     }
 }

@@ -3,8 +3,21 @@ import UIKit
 import CoreImage
 import CoreImage.CIFilterBuiltins
 
+func novaFormatTime(_ value: Double) -> String {
+    guard value.isFinite, value >= 0 else { return "0:00" }
+    let total = Int(value)
+    let hours = total / 3600
+    let mins = (total % 3600) / 60
+    let secs = total % 60
+    if hours > 0 {
+        return String(format: "%d:%02d:%02d", hours, mins, secs)
+    }
+    return String(format: "%d:%02d", mins, secs)
+}
+
 struct DynamicBackdrop: View {
     let artwork: UIImage?
+    var trackID: UUID? = nil
     @State private var drift = false
 
     private var palette: [Color] {
@@ -57,7 +70,7 @@ struct DynamicBackdrop: View {
                 drift = true
             }
         }
-        .animation(.easeInOut(duration: 1.2), value: artwork?.hash)
+        .animation(.easeInOut(duration: 1.2), value: trackID)
     }
 }
 
@@ -66,9 +79,15 @@ struct AlbumCarousel: View {
     let tracks: [Track]
     let onSelect: (Track) -> Void
     @State private var dragOffset: CGFloat = 0
+    @State private var previewIndex: Int = 0
 
     private var currentIndex: Int {
-        tracks.firstIndex { $0.id == player.currentTrack?.id } ?? 0
+        if let active = player.currentTrack,
+           let index = tracks.firstIndex(where: { $0.id == active.id }) {
+            return index
+        }
+        guard !tracks.isEmpty else { return 0 }
+        return min(max(previewIndex, 0), tracks.count - 1)
     }
 
     var body: some View {
@@ -90,10 +109,10 @@ struct AlbumCarousel: View {
                                 .blur(radius: relative == 0 ? 0 : 0.6)
                                 .zIndex(Double(10 - abs(relative)))
                                 .onTapGesture {
-                                    if relative == 0 { onSelect(track) }
-                                    else { onSelect(track) }
+                                    previewIndex = index
+                                    onSelect(track)
                                 }
-                                .animation(.spring(response: 0.58, dampingFraction: 0.78), value: player.currentTrack?.id)
+                                .animation(.spring(response: 0.58, dampingFraction: 0.78), value: currentIndex)
                         }
                     }
                 } else {
@@ -115,11 +134,29 @@ struct AlbumCarousel: View {
                     .onChanged { dragOffset = $0.translation.width }
                     .onEnded { value in
                         let threshold: CGFloat = 42
-                        if value.translation.width < -threshold { player.next(in: tracks) }
-                        if value.translation.width > threshold { player.previous(in: tracks) }
+                        if !tracks.isEmpty {
+                            if value.translation.width < -threshold {
+                                if player.currentTrack != nil {
+                                    player.next(in: tracks)
+                                } else {
+                                    previewIndex = (currentIndex + 1) % tracks.count
+                                }
+                            } else if value.translation.width > threshold {
+                                if player.currentTrack != nil {
+                                    player.previous(in: tracks)
+                                } else {
+                                    previewIndex = (currentIndex - 1 + tracks.count) % tracks.count
+                                }
+                            }
+                        }
                         withAnimation(.spring(response: 0.42, dampingFraction: 0.72)) { dragOffset = 0 }
                     }
             )
+            .onChange(of: player.currentTrack?.id) { _, newID in
+                if let newID, let idx = tracks.firstIndex(where: { $0.id == newID }) {
+                    previewIndex = idx
+                }
+            }
         }
     }
 
@@ -157,6 +194,16 @@ struct AlbumCoverCard: View {
                 LinearGradient(colors: [.clear, .black.opacity(0.18)], startPoint: .center, endPoint: .bottom)
                     .clipShape(RoundedRectangle(cornerRadius: 24))
             }
+            .overlay(alignment: .topTrailing) {
+                if track.isFavorite {
+                    Image(systemName: "heart.fill")
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundStyle(.pink)
+                        .padding(7)
+                        .background(.ultraThinMaterial, in: Circle())
+                        .padding(10)
+                }
+            }
 
             VStack(spacing: 4) {
                 Text(track.title)
@@ -182,28 +229,56 @@ struct AlbumCoverCard: View {
 struct PlaybackControls: View {
     @EnvironmentObject private var player: MusicPlayer
     @EnvironmentObject private var library: MusicLibrary
+    @State private var isDragging = false
+    @State private var dragValue: Double = 0
+
+    private var displayedProgress: Double {
+        isDragging ? dragValue : player.progress
+    }
 
     var body: some View {
         VStack(spacing: 16) {
             VStack(spacing: 6) {
                 Slider(
-                    value: Binding(get: { player.progress }, set: { player.seek(to: $0) }),
-                    in: 0...max(player.duration, 1)
+                    value: Binding(
+                        get: { displayedProgress },
+                        set: { dragValue = $0 }
+                    ),
+                    in: 0...max(player.duration, 1),
+                    onEditingChanged: { editing in
+                        isDragging = editing
+                        player.isUserScrubbing = editing
+                        if editing {
+                            dragValue = player.progress
+                        } else {
+                            player.seek(to: dragValue)
+                        }
+                    }
                 )
                 .tint(.white)
+
                 HStack {
-                    Text(timeString(player.progress))
+                    Text(novaFormatTime(displayedProgress))
                     Spacer()
-                    Text(timeString(player.duration))
+                    Text(novaFormatTime(player.duration))
                 }
                 .font(.system(size: 11, weight: .medium, design: .rounded).monospacedDigit())
                 .foregroundStyle(.white.opacity(0.62))
             }
 
             HStack(spacing: 0) {
-                control("shuffle", size: 19) {}
+                modeControl(
+                    symbol: "shuffle",
+                    isActive: player.isShuffleEnabled
+                ) {
+                    player.toggleShuffle()
+                    UISelectionFeedbackGenerator().selectionChanged()
+                }
                 Spacer()
-                control("backward.end.fill", size: 24) { player.previous(in: library.tracks) }
+                control("backward.end.fill", size: 24) {
+                    player.previous(in: library.tracks)
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                }
                 Spacer()
                 Button {
                     withAnimation(.spring(response: 0.32, dampingFraction: 0.55)) {
@@ -222,9 +297,18 @@ struct PlaybackControls: View {
                 }
                 .buttonStyle(.plain)
                 Spacer()
-                control("forward.end.fill", size: 24) { player.next(in: library.tracks) }
+                control("forward.end.fill", size: 24) {
+                    player.next(in: library.tracks)
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                }
                 Spacer()
-                control("repeat", size: 19) {}
+                modeControl(
+                    symbol: player.repeatMode.icon,
+                    isActive: player.repeatMode != .off
+                ) {
+                    player.cycleRepeatMode()
+                    UISelectionFeedbackGenerator().selectionChanged()
+                }
             }
             .foregroundStyle(.white)
         }
@@ -232,48 +316,104 @@ struct PlaybackControls: View {
 
     private func control(_ symbol: String, size: CGFloat, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            Image(systemName: symbol).font(.system(size: size, weight: .semibold))
-                .frame(width: 34, height: 44)
+            Image(systemName: symbol)
+                .font(.system(size: size, weight: .semibold))
+                .frame(width: 40, height: 44)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
     }
 
-    private func timeString(_ value: Double) -> String {
-        guard value.isFinite else { return "0:00" }
-        return String(format: "%d:%02d", Int(value) / 60, Int(value) % 60)
+    private func modeControl(symbol: String, isActive: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            VStack(spacing: 4) {
+                Image(systemName: symbol)
+                    .font(.system(size: 18, weight: .semibold))
+                    .foregroundStyle(isActive ? Color(red: 0.72, green: 0.56, blue: 1.0) : Color.white.opacity(0.62))
+                Circle()
+                    .fill(isActive ? Color(red: 0.72, green: 0.56, blue: 1.0) : Color.clear)
+                    .frame(width: 4, height: 4)
+            }
+            .frame(width: 40, height: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 }
 
 struct MiniPlayer: View {
     @EnvironmentObject private var player: MusicPlayer
+    @EnvironmentObject private var library: MusicLibrary
     let onTap: () -> Void
 
+    private var ratio: CGFloat {
+        guard player.duration > 0 else { return 0 }
+        return min(max(CGFloat(player.progress / player.duration), 0), 1)
+    }
+
     var body: some View {
-        Button(action: onTap) {
-            HStack(spacing: 12) {
-                artwork
-                    .frame(width: 42, height: 42)
-                    .clipShape(RoundedRectangle(cornerRadius: 9))
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(player.currentTrack?.title ?? "")
-                        .font(.system(size: 13, weight: .bold))
-                        .lineLimit(1)
-                    Text(player.currentTrack?.artist ?? "")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.white.opacity(0.62))
-                        .lineLimit(1)
+        HStack(spacing: 12) {
+            Button(action: onTap) {
+                HStack(spacing: 12) {
+                    artwork
+                        .frame(width: 42, height: 42)
+                        .clipShape(RoundedRectangle(cornerRadius: 9))
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(player.currentTrack?.title ?? "")
+                            .font(.system(size: 13, weight: .bold))
+                            .foregroundStyle(.white)
+                            .lineLimit(1)
+                        Text(player.currentTrack?.artist ?? "")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.white.opacity(0.62))
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 4)
                 }
-                Spacer()
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            Button {
+                player.togglePlayback()
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            } label: {
                 Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
                     .font(.system(size: 16, weight: .bold))
-                    .padding(.horizontal, 8)
+                    .foregroundStyle(.white)
+                    .frame(width: 34, height: 34)
+                    .contentShape(Rectangle())
             }
-            .padding(10)
-            .background(.ultraThinMaterial, in: Capsule())
-            .overlay(Capsule().stroke(.white.opacity(0.18), lineWidth: 1))
+            .buttonStyle(.plain)
+            .accessibilityLabel(player.isPlaying ? "Pausar" : "Reproducir")
+
+            Button {
+                player.next(in: library.tracks)
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            } label: {
+                Image(systemName: "forward.fill")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.85))
+                    .frame(width: 30, height: 34)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Siguiente")
         }
-        .buttonStyle(.plain)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .background(.ultraThinMaterial, in: Capsule())
+        .overlay(alignment: .bottomLeading) {
+            GeometryReader { geo in
+                Capsule()
+                    .fill(Color.white.opacity(0.65))
+                    .frame(width: max(0, (geo.size.width - 40) * ratio), height: 2)
+                    .padding(.leading, 20)
+            }
+            .frame(height: 2)
+            .allowsHitTesting(false)
+        }
+        .overlay(Capsule().stroke(.white.opacity(0.18), lineWidth: 1))
     }
 
     @ViewBuilder private var artwork: some View {
@@ -281,7 +421,7 @@ struct MiniPlayer: View {
             Image(uiImage: image).resizable().scaledToFill()
         } else {
             RoundedRectangle(cornerRadius: 9).fill(.purple.gradient)
-                .overlay(Image(systemName: "music.note"))
+                .overlay(Image(systemName: "music.note").foregroundStyle(.white))
         }
     }
 }
