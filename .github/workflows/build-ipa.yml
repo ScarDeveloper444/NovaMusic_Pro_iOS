@@ -63,8 +63,8 @@ jobs:
       env:
         GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       run: |
-        TAG="v1.1-build-${{ github.run_number }}"
+        TAG="v1.2-build-${{ github.run_number }}"
         gh release create "$TAG" build/NovaMusic.ipa \
           --title "NovaMusic Pro $TAG" \
-          --notes "Compilación automática de NovaMusic Pro iOS (IPA sin firmar para sideloading)." \
+          --notes "Compilación automática de NovaMusic Pro iOS v1.2 (IPA sin firmar para sideloading)." \
           --latest

@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 import CoreImage
 import CoreImage.CIFilterBuiltins
 
@@ -13,6 +14,68 @@ func novaFormatTime(_ value: Double) -> String {
         return String(format: "%d:%02d:%02d", hours, mins, secs)
     }
     return String(format: "%d:%02d", mins, secs)
+}
+
+@MainActor
+final class DocumentPickerPresenter: NSObject, UIDocumentPickerDelegate {
+    static let shared = DocumentPickerPresenter()
+    private var onPick: (([URL]) -> Void)?
+
+    func presentAudioPicker(onPick: @escaping ([URL]) -> Void) {
+        self.onPick = onPick
+
+        var types: [UTType] = [
+            .audio,
+            .mp3,
+            .mpeg4Audio,
+            .wav,
+            .aiff,
+            .movie,
+            .mpeg4Movie,
+            .quickTimeMovie
+        ]
+        if let flac = UTType(filenameExtension: "flac") { types.append(flac) }
+        if let aac = UTType(filenameExtension: "aac") { types.append(aac) }
+        if let m4a = UTType(filenameExtension: "m4a") { types.append(m4a) }
+        if let alac = UTType(filenameExtension: "alac") { types.append(alac) }
+        types.append(.data)
+
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: types, asCopy: true)
+        picker.allowsMultipleSelection = true
+        picker.delegate = self
+
+        guard let topVC = Self.topViewController() else {
+            self.onPick = nil
+            return
+        }
+        topVC.present(picker, animated: true)
+    }
+
+    nonisolated func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+        Task { @MainActor in
+            let handler = self.onPick
+            self.onPick = nil
+            handler?(urls)
+        }
+    }
+
+    nonisolated func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+        Task { @MainActor in
+            self.onPick = nil
+        }
+    }
+
+    private static func topViewController() -> UIViewController? {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let keyWindow = scenes
+            .flatMap(\.windows)
+            .first(where: \.isKeyWindow) ?? scenes.first?.windows.first
+        var top = keyWindow?.rootViewController
+        while let presented = top?.presentedViewController {
+            top = presented
+        }
+        return top
+    }
 }
 
 struct DynamicBackdrop: View {
@@ -78,6 +141,7 @@ struct AlbumCarousel: View {
     @EnvironmentObject private var player: MusicPlayer
     let tracks: [Track]
     let onSelect: (Track) -> Void
+    var onEmptyTap: (() -> Void)? = nil
     @State private var dragOffset: CGFloat = 0
     @State private var previewIndex: Int = 0
 
@@ -116,15 +180,25 @@ struct AlbumCarousel: View {
                         }
                     }
                 } else {
-                    RoundedRectangle(cornerRadius: 32)
-                        .fill(.ultraThinMaterial)
-                        .frame(width: cardWidth, height: cardWidth + 58)
-                        .overlay {
-                            Image(systemName: "waveform")
-                                .font(.system(size: 58, weight: .ultraLight))
-                                .foregroundStyle(.white.opacity(0.75))
-                        }
-                        .overlay(RoundedRectangle(cornerRadius: 32).stroke(.white.opacity(0.22), lineWidth: 1))
+                    Button {
+                        onEmptyTap?()
+                    } label: {
+                        RoundedRectangle(cornerRadius: 32)
+                            .fill(.ultraThinMaterial)
+                            .frame(width: cardWidth, height: cardWidth + 58)
+                            .overlay {
+                                VStack(spacing: 14) {
+                                    Image(systemName: "plus.circle")
+                                        .font(.system(size: 52, weight: .ultraLight))
+                                        .foregroundStyle(.white.opacity(0.85))
+                                    Text("Toca para añadir música")
+                                        .font(.system(size: 13, weight: .medium))
+                                        .foregroundStyle(.white.opacity(0.65))
+                                }
+                            }
+                            .overlay(RoundedRectangle(cornerRadius: 32).stroke(.white.opacity(0.22), lineWidth: 1))
+                    }
+                    .buttonStyle(.plain)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)

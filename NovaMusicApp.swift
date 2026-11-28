@@ -17,7 +17,7 @@ struct NovaMusicApp: App {
                     }
                 }
                 .task {
-                    await library.scanDocumentsDropFolder()
+                    await library.scanDocumentsDropFolder(silentIfEmpty: true)
                 }
         }
     }

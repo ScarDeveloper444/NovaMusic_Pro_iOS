@@ -1,4 +1,5 @@
 import SwiftUI
+import PhotosUI
 
 enum LibrarySection: String, CaseIterable, Identifiable {
     case all = "Todas"
@@ -7,17 +8,59 @@ enum LibrarySection: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+private enum LibraryModal: Identifiable {
+    case editTrack(Track)
+    case pickPlaylist(Track)
+    case playlistDetail(UUID)
+
+    var id: String {
+        switch self {
+        case .editTrack(let track): return "edit-\(track.id)"
+        case .pickPlaylist(let track): return "pick-\(track.id)"
+        case .playlistDetail(let id): return "detail-\(id)"
+        }
+    }
+}
+
+private enum NowPlayingModal: Identifiable {
+    case queue
+    case pickPlaylist(Track)
+    case editTrack(Track)
+
+    var id: String {
+        switch self {
+        case .queue: return "queue"
+        case .pickPlaylist(let track): return "np-pick-\(track.id)"
+        case .editTrack(let track): return "np-edit-\(track.id)"
+        }
+    }
+}
+
+struct PickedVideoItem: Transferable, Sendable {
+    let url: URL
+    static var transferRepresentation: some TransferRepresentation {
+        FileRepresentation(contentType: .movie) { item in
+            SentTransferredFile(item.url)
+        } importing: { received in
+            let ext = received.file.pathExtension.isEmpty ? "mov" : received.file.pathExtension
+            let copy = FileManager.default.temporaryDirectory
+                .appendingPathComponent("\(UUID().uuidString).\(ext)")
+            try FileManager.default.copyItem(at: received.file, to: copy)
+            return Self(url: copy)
+        }
+    }
+}
+
 struct LibraryScreen: View {
     @EnvironmentObject private var library: MusicLibrary
     @EnvironmentObject private var player: MusicPlayer
     let onPlay: (Track, [Track]) -> Void
+    let onImport: () -> Void
 
     @State private var query = ""
     @State private var section: LibrarySection = .all
     @State private var sortOrder: LibrarySortOrder = .recent
-    @State private var editingTrack: Track?
-    @State private var playlistPickerTrack: Track?
-    @State private var selectedPlaylistID: UUID?
+    @State private var activeModal: LibraryModal?
     @State private var showNewPlaylistAlert = false
     @State private var newPlaylistName = ""
     @State private var renamingPlaylist: Playlist?
@@ -83,17 +126,13 @@ struct LibraryScreen: View {
         }
         .padding(.horizontal, 22)
         .padding(.top, 14)
-        .sheet(item: $editingTrack) { track in
-            TrackMetadataSheet(track: track)
-        }
-        .sheet(item: $playlistPickerTrack) { track in
-            PlaylistPickerSheet(track: track)
-        }
-        .sheet(isPresented: Binding(
-            get: { selectedPlaylistID != nil },
-            set: { if !$0 { selectedPlaylistID = nil } }
-        )) {
-            if let pid = selectedPlaylistID {
+        .sheet(item: $activeModal) { modal in
+            switch modal {
+            case .editTrack(let track):
+                TrackMetadataSheet(track: track)
+            case .pickPlaylist(let track):
+                PlaylistPickerSheet(track: track)
+            case .playlistDetail(let pid):
                 PlaylistDetailSheet(playlistID: pid, onPlay: onPlay)
             }
         }
@@ -191,14 +230,28 @@ struct LibraryScreen: View {
 
             if filteredTracks.isEmpty {
                 Spacer()
-                ContentUnavailableView(
-                    section == .favorites ? "Sin canciones favoritas" : "Tu biblioteca está vacía",
-                    systemImage: section == .favorites ? "heart" : "music.note.list",
-                    description: Text(section == .favorites
-                        ? "Toca el corazón en cualquier canción para guardarla aquí."
-                        : "Añade archivos de audio (MP3, M4A, FLAC, WAV) para verlos aquí.")
-                )
-                .foregroundStyle(.white)
+                VStack(spacing: 14) {
+                    ContentUnavailableView(
+                        section == .favorites ? "Sin canciones favoritas" : "Tu biblioteca está vacía",
+                        systemImage: section == .favorites ? "heart" : "music.note.list",
+                        description: Text(section == .favorites
+                            ? "Toca el corazón en cualquier canción para guardarla aquí."
+                            : "Añade archivos de audio (MP3, M4A, FLAC, WAV) o videos para escucharlos aquí.")
+                    )
+                    .foregroundStyle(.white)
+
+                    if section == .all {
+                        Button(action: onImport) {
+                            Label("Añadir canciones", systemImage: "plus")
+                                .font(.system(size: 14, weight: .bold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 22)
+                                .padding(.vertical, 12)
+                                .background(Color(red: 0.48, green: 0.30, blue: 0.85).opacity(0.7), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
                 Spacer()
             } else {
                 ScrollView(showsIndicators: false) {
@@ -211,15 +264,15 @@ struct LibraryScreen: View {
                                 onTap: { onPlay(track, filteredTracks) },
                                 onPlayNext: {
                                     player.playNext(track)
-                                    library.importMessage = "Se reproducirá a continuación."
+                                    library.notify("Se reproducirá a continuación.")
                                 },
                                 onEnqueue: {
                                     player.enqueue(track)
-                                    library.importMessage = "Añadida a la cola."
+                                    library.notify("Añadida a la cola.")
                                 },
                                 onToggleFavorite: { library.toggleFavorite(track) },
-                                onAddToPlaylist: { playlistPickerTrack = track },
-                                onEdit: { editingTrack = track },
+                                onAddToPlaylist: { activeModal = .pickPlaylist(track) },
+                                onEdit: { activeModal = .editTrack(track) },
                                 onDelete: { library.remove(track) }
                             )
                         }
@@ -268,7 +321,7 @@ struct LibraryScreen: View {
                         ForEach(filteredPlaylists) { playlist in
                             let playlistTracks = library.tracks(in: playlist)
                             Button {
-                                selectedPlaylistID = playlist.id
+                                activeModal = .playlistDetail(playlist.id)
                             } label: {
                                 HStack(spacing: 13) {
                                     playlistCover(tracks: playlistTracks)
@@ -461,57 +514,123 @@ struct TrackRow: View {
 
 struct ImportScreen: View {
     @EnvironmentObject private var library: MusicLibrary
-    let onImport: () -> Void
+    let onImportFiles: () -> Void
+    @State private var selectedPhotoVideos: [PhotosPickerItem] = []
 
     var body: some View {
-        VStack(spacing: 20) {
-            Spacer()
-            Image(systemName: "waveform.badge.plus")
-                .font(.system(size: 48, weight: .light))
-                .foregroundStyle(.white)
-                .symbolEffect(.pulse, options: .repeating)
+        ScrollView(showsIndicators: false) {
+            VStack(spacing: 18) {
+                Spacer(minLength: 16)
 
-            Text("Tu música vive aquí.")
-                .font(.system(size: 25, weight: .bold, design: .rounded))
+                Image(systemName: "waveform.badge.plus")
+                    .font(.system(size: 46, weight: .light))
+                    .foregroundStyle(.white)
+                    .symbolEffect(.pulse, options: .repeating)
 
-            Text("Importa MP3, M4A, AAC, WAV o FLAC desde Archivos.\nTambién puedes usar «Abrir en Nova» desde cualquier app.")
-                .font(.system(size: 14))
-                .multilineTextAlignment(.center)
-                .foregroundStyle(.white.opacity(0.68))
-                .lineSpacing(5)
+                Text("Tu música vive aquí.")
+                    .font(.system(size: 25, weight: .bold, design: .rounded))
 
-            Button(action: onImport) {
-                Label(library.isImporting ? "Importando..." : "Seleccionar archivos de audio",
-                      systemImage: "plus")
-                    .font(.system(size: 15, weight: .bold))
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 18)
-                    .background(LinearGradient(colors: [.purple, .blue], startPoint: .leading, endPoint: .trailing),
-                                in: Capsule())
-                    .shadow(color: .purple.opacity(0.35), radius: 22, y: 9)
+                Text("Importa MP3, M4A, AAC, WAV o FLAC desde Archivos,\nextrae audio de videos en Fotos o usa «Abrir en Nova».")
+                    .font(.system(size: 13.5))
+                    .multilineTextAlignment(.center)
+                    .foregroundStyle(.white.opacity(0.68))
+                    .lineSpacing(4)
+
+                Button(action: onImportFiles) {
+                    Label(library.isImporting ? "Importando..." : "Seleccionar desde Archivos",
+                          systemImage: "folder.badge.plus")
+                        .font(.system(size: 15, weight: .bold))
+                        .foregroundStyle(.white)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 17)
+                        .background(LinearGradient(colors: [.purple, .blue], startPoint: .leading, endPoint: .trailing),
+                                    in: Capsule())
+                        .shadow(color: .purple.opacity(0.35), radius: 22, y: 9)
+                }
+                .disabled(library.isImporting)
+
+                PhotosPicker(
+                    selection: $selectedPhotoVideos,
+                    maxSelectionCount: 10,
+                    matching: .videos
+                ) {
+                    Label("Extraer audio de Video (Fotos)", systemImage: "film.stack")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 15)
+                        .background(.ultraThinMaterial, in: Capsule())
+                        .overlay(Capsule().stroke(.white.opacity(0.2), lineWidth: 1))
+                }
+                .disabled(library.isImporting)
+                .onChange(of: selectedPhotoVideos) { _, newItems in
+                    guard !newItems.isEmpty else { return }
+                    Task {
+                        library.isImporting = true
+                        var urls: [URL] = []
+                        var titles: [URL: String] = [:]
+                        for (index, item) in newItems.enumerated() {
+                            if let picked = try? await item.loadTransferable(type: PickedVideoItem.self) {
+                                urls.append(picked.url)
+                                let rawName = picked.url.deletingPathExtension().lastPathComponent
+                                if UUID(uuidString: rawName) != nil || rawName.isEmpty {
+                                    titles[picked.url] = "Audio de video \(library.tracks.count + index + 1)"
+                                }
+                            }
+                        }
+                        selectedPhotoVideos = []
+                        if !urls.isEmpty {
+                            await library.importFiles(urls, customDefaultTitles: titles)
+                        } else {
+                            library.isImporting = false
+                            library.notify("No se pudo cargar el video de Fotos.")
+                        }
+                    }
+                }
+
+                Button {
+                    Task { await library.scanDocumentsDropFolder(silentIfEmpty: false) }
+                } label: {
+                    Label("Escanear carpeta Nova en Archivos", systemImage: "arrow.clockwise")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.85))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 13)
+                        .background(.white.opacity(0.08), in: Capsule())
+                        .overlay(Capsule().stroke(.white.opacity(0.14), lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+                .disabled(library.isImporting)
+
+                if let status = library.lastImportStatus {
+                    Text(status)
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(Color(red: 0.80, green: 0.72, blue: 1.0))
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 10)
+                        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14))
+                }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("CONSEJO RÁPIDO")
+                        .font(.system(size: 10, weight: .bold))
+                        .tracking(1.6)
+                        .foregroundStyle(.white.opacity(0.55))
+                    Text("Si descargas música en Safari o Telegram, toca Compartir → «Abrir en Nova» o copia tus MP3 dentro de Archivos → En mi iPhone → Nova.")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.white.opacity(0.65))
+                        .lineSpacing(3)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(14)
+                .background(.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 16))
+                .overlay(RoundedRectangle(cornerRadius: 16).stroke(.white.opacity(0.1), lineWidth: 1))
+
+                Spacer(minLength: 10)
             }
-            .disabled(library.isImporting)
-
-            Button {
-                Task { await library.scanDocumentsDropFolder() }
-            } label: {
-                Label("Escanear carpeta Nova en Archivos", systemImage: "folder.badge.gearshape")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.85))
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 13)
-                    .background(.ultraThinMaterial, in: Capsule())
-                    .overlay(Capsule().stroke(.white.opacity(0.16), lineWidth: 1))
-            }
-            .buttonStyle(.plain)
-
-            Spacer()
-            Text("Archivos 100% locales • Sin cuentas ni límites")
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(.white.opacity(0.45))
-                .padding(.bottom, 20)
+            .padding(.horizontal, 26)
         }
-        .padding(.horizontal, 28)
     }
 }
 
@@ -525,7 +644,6 @@ struct SettingsScreen: View {
     var body: some View {
         ScrollView(showsIndicators: false) {
             VStack(spacing: 14) {
-                // Sleep timer
                 VStack(alignment: .leading, spacing: 10) {
                     HStack(spacing: 12) {
                         iconBadge("moon.zzz.fill")
@@ -564,14 +682,13 @@ struct SettingsScreen: View {
                 }
                 .novaCard()
 
-                // Playback rate
                 VStack(alignment: .leading, spacing: 10) {
                     HStack(spacing: 12) {
                         iconBadge("speedometer")
                         VStack(alignment: .leading, spacing: 3) {
                             Text("Velocidad de reproducción")
                                 .font(.system(size: 14, weight: .semibold))
-                            Text("Actual: \(String(format: "%.2gx", player.playbackRate))")
+                            Text("Actual: \(String(format: "%.2gx", Double(player.playbackRate)))")
                                 .font(.system(size: 11))
                                 .foregroundStyle(.white.opacity(0.58))
                         }
@@ -584,7 +701,7 @@ struct SettingsScreen: View {
                                 player.setPlaybackRate(rate)
                                 UISelectionFeedbackGenerator().selectionChanged()
                             } label: {
-                                Text("\(String(format: "%.2gx", rate))")
+                                Text("\(String(format: "%.2gx", Double(rate)))")
                                     .font(.system(size: 12, weight: .semibold))
                                     .frame(maxWidth: .infinity)
                                     .padding(.vertical, 8)
@@ -596,7 +713,6 @@ struct SettingsScreen: View {
                 }
                 .novaCard()
 
-                // Headphones disconnect toggle
                 HStack(spacing: 12) {
                     iconBadge("headphones")
                     VStack(alignment: .leading, spacing: 3) {
@@ -613,7 +729,6 @@ struct SettingsScreen: View {
                 }
                 .novaCard()
 
-                // Storage & Maintenance
                 VStack(alignment: .leading, spacing: 12) {
                     HStack(spacing: 12) {
                         iconBadge("internaldrive")
@@ -628,7 +743,7 @@ struct SettingsScreen: View {
                     }
                     HStack(spacing: 10) {
                         Button {
-                            Task { await library.scanDocumentsDropFolder() }
+                            Task { await library.scanDocumentsDropFolder(silentIfEmpty: false) }
                         } label: {
                             Text("Escanear carpeta")
                                 .font(.system(size: 12, weight: .semibold))
@@ -652,13 +767,12 @@ struct SettingsScreen: View {
                 }
                 .novaCard()
 
-                // About
                 HStack(spacing: 12) {
                     iconBadge("sparkles")
                     VStack(alignment: .leading, spacing: 3) {
                         Text("NovaMusic Pro")
                             .font(.system(size: 14, weight: .semibold))
-                        Text("Versión 1.1 • Audio local MP3, M4A, WAV, FLAC, AAC")
+                        Text("Versión 1.2 • Audio local MP3, M4A, WAV, FLAC, AAC y video")
                             .font(.system(size: 11))
                             .foregroundStyle(.white.opacity(0.58))
                     }
@@ -699,9 +813,7 @@ struct NowPlayingScreen: View {
     @EnvironmentObject private var library: MusicLibrary
     @Environment(\.dismiss) private var dismiss
 
-    @State private var showQueue = false
-    @State private var showPlaylistPicker = false
-    @State private var showMetadataEditor = false
+    @State private var activeModal: NowPlayingModal?
 
     var body: some View {
         ZStack {
@@ -724,17 +836,17 @@ struct NowPlayingScreen: View {
                     Spacer()
                     if let track = player.currentTrack {
                         Menu {
-                            Button { showQueue = true } label: {
+                            Button { activeModal = .queue } label: {
                                 Label("Ver cola de reproducción", systemImage: "list.bullet")
                             }
-                            Button { showPlaylistPicker = true } label: {
+                            Button { activeModal = .pickPlaylist(track) } label: {
                                 Label("Añadir a playlist", systemImage: "music.note.list")
                             }
                             Button { library.toggleFavorite(track) } label: {
                                 Label(track.isFavorite ? "Quitar de favoritas" : "Marcar favorita",
                                       systemImage: track.isFavorite ? "heart.slash" : "heart")
                             }
-                            Button { showMetadataEditor = true } label: {
+                            Button { activeModal = .editTrack(track) } label: {
                                 Label("Editar información", systemImage: "pencil")
                             }
                         } label: {
@@ -785,7 +897,7 @@ struct NowPlayingScreen: View {
                         .padding(.horizontal, 28)
 
                     HStack(spacing: 14) {
-                        Button { showQueue = true } label: {
+                        Button { activeModal = .queue } label: {
                             Label("Cola (\(player.queue.count))", systemImage: "list.bullet")
                                 .font(.system(size: 12, weight: .semibold))
                                 .padding(.horizontal, 14)
@@ -797,12 +909,12 @@ struct NowPlayingScreen: View {
 
                         Menu {
                             ForEach([Float(0.75), 1.0, 1.25, 1.5, 2.0], id: \.self) { rate in
-                                Button("\(String(format: "%.2gx", rate))") {
+                                Button("\(String(format: "%.2gx", Double(rate)))") {
                                     player.setPlaybackRate(rate)
                                 }
                             }
                         } label: {
-                            Label("\(String(format: "%.2gx", player.playbackRate))", systemImage: "speedometer")
+                            Label("\(String(format: "%.2gx", Double(player.playbackRate)))", systemImage: "speedometer")
                                 .font(.system(size: 12, weight: .semibold))
                                 .padding(.horizontal, 14)
                                 .padding(.vertical, 9)
@@ -842,16 +954,13 @@ struct NowPlayingScreen: View {
                 Spacer(minLength: 0)
             }
         }
-        .sheet(isPresented: $showQueue) {
-            QueueSheet()
-        }
-        .sheet(isPresented: $showPlaylistPicker) {
-            if let track = player.currentTrack {
+        .sheet(item: $activeModal) { modal in
+            switch modal {
+            case .queue:
+                QueueSheet()
+            case .pickPlaylist(let track):
                 PlaylistPickerSheet(track: track)
-            }
-        }
-        .sheet(isPresented: $showMetadataEditor) {
-            if let track = player.currentTrack {
+            case .editTrack(let track):
                 TrackMetadataSheet(track: track)
             }
         }
@@ -994,7 +1103,7 @@ struct PlaylistPickerSheet: View {
                         TextField("Nombre de nueva playlist", text: $newName)
                         Button("Crear") {
                             library.createPlaylist(name: newName, initialTrack: track)
-                            library.importMessage = "Añadida a \(newName)."
+                            library.notify("Añadida a \(newName).")
                             dismiss()
                         }
                         .disabled(newName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
@@ -1007,7 +1116,7 @@ struct PlaylistPickerSheet: View {
                             let alreadyIn = playlist.trackIDs.contains(track.id)
                             Button {
                                 library.addTrack(track, to: playlist)
-                                library.importMessage = "Añadida a \(playlist.name)."
+                                library.notify("Añadida a \(playlist.name).")
                                 dismiss()
                             } label: {
                                 HStack {

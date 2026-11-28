@@ -1,13 +1,22 @@
 import SwiftUI
-import UniformTypeIdentifiers
+
+private enum RootSheet: Identifiable {
+    case nowPlaying
+    case queue
+
+    var id: String {
+        switch self {
+        case .nowPlaying: return "nowPlaying"
+        case .queue: return "queue"
+        }
+    }
+}
 
 struct NovaRootView: View {
     @EnvironmentObject private var library: MusicLibrary
     @EnvironmentObject private var player: MusicPlayer
     @State private var selectedTab: NovaTab = .home
-    @State private var showImporter = false
-    @State private var showNowPlaying = false
-    @State private var showQueue = false
+    @State private var activeSheet: RootSheet?
     @State private var toast: String?
     @State private var toastTask: Task<Void, Never>?
     @Namespace private var tabNamespace
@@ -25,12 +34,15 @@ struct NovaRootView: View {
                         homeContent
                             .transition(.asymmetric(insertion: .opacity.combined(with: .scale(scale: 0.97)), removal: .opacity))
                     case .library:
-                        LibraryScreen(onPlay: { track, context in
-                            player.play(track, in: context)
-                        })
+                        LibraryScreen(
+                            onPlay: { track, context in
+                                player.play(track, in: context)
+                            },
+                            onImport: openAudioPicker
+                        )
                         .transition(.move(edge: .trailing).combined(with: .opacity))
                     case .downloads:
-                        ImportScreen(onImport: { showImporter = true })
+                        ImportScreen(onImportFiles: openAudioPicker)
                             .transition(.move(edge: .bottom).combined(with: .opacity))
                     case .settings:
                         SettingsScreen()
@@ -40,7 +52,7 @@ struct NovaRootView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
 
                 if player.currentTrack != nil && selectedTab != .home {
-                    MiniPlayer { showNowPlaying = true }
+                    MiniPlayer { activeSheet = .nowPlaying }
                         .padding(.horizontal, 18)
                         .padding(.bottom, 8)
                         .transition(.move(edge: .bottom).combined(with: .opacity))
@@ -49,14 +61,31 @@ struct NovaRootView: View {
             }
             .padding(.top, 8)
 
+            if library.isImporting {
+                HStack(spacing: 10) {
+                    ProgressView()
+                        .tint(.white)
+                    Text("Importando música...")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(.white)
+                }
+                .padding(.horizontal, 18)
+                .padding(.vertical, 12)
+                .background(.ultraThinMaterial, in: Capsule())
+                .overlay(Capsule().stroke(.white.opacity(0.2), lineWidth: 1))
+                .zIndex(9)
+            }
+
             if let toast {
                 VStack {
                     Spacer()
                     Text(toast)
                         .font(.system(size: 13, weight: .semibold))
+                        .multilineTextAlignment(.center)
                         .padding(.horizontal, 18).padding(.vertical, 12)
                         .background(.ultraThinMaterial, in: Capsule())
                         .overlay(Capsule().stroke(.white.opacity(0.16), lineWidth: 1))
+                        .padding(.horizontal, 24)
                         .padding(.bottom, 100)
                 }
                 .transition(.move(edge: .bottom).combined(with: .opacity))
@@ -65,32 +94,19 @@ struct NovaRootView: View {
         }
         .animation(.spring(response: 0.55, dampingFraction: 0.86), value: selectedTab)
         .animation(.spring(response: 0.55, dampingFraction: 0.82), value: player.currentTrack?.id)
-        .fileImporter(
-            isPresented: $showImporter,
-            allowedContentTypes: [.audio],
-            allowsMultipleSelection: true
-        ) { result in
-            switch result {
-            case .success(let urls):
-                Task {
-                    await library.importFiles(urls)
-                }
-            case .failure:
-                showToast("No se pudieron abrir los archivos.")
+        .sheet(item: $activeSheet) { sheet in
+            switch sheet {
+            case .nowPlaying:
+                NowPlayingScreen()
+                    .presentationDetents([.large])
+                    .presentationDragIndicator(.hidden)
+            case .queue:
+                QueueSheet()
             }
         }
-        .sheet(isPresented: $showNowPlaying) {
-            NowPlayingScreen()
-                .presentationDetents([.large])
-                .presentationDragIndicator(.hidden)
-        }
-        .sheet(isPresented: $showQueue) {
-            QueueSheet()
-        }
-        .onChange(of: library.importMessage) { _, value in
-            if let value {
-                showToast(value)
-                library.importMessage = nil
+        .onChange(of: library.toastEvent) { _, event in
+            if let event {
+                showToast(event.message)
             }
         }
         .onChange(of: library.tracks) { _, updated in
@@ -103,11 +119,20 @@ struct NovaRootView: View {
         }
     }
 
+    private func openAudioPicker() {
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        DocumentPickerPresenter.shared.presentAudioPicker { urls in
+            Task {
+                await library.importFiles(urls)
+            }
+        }
+    }
+
     private func showToast(_ message: String) {
         toastTask?.cancel()
         withAnimation(.spring()) { toast = message }
         toastTask = Task {
-            try? await Task.sleep(for: .seconds(2.5))
+            try? await Task.sleep(for: .seconds(2.8))
             if !Task.isCancelled {
                 withAnimation(.easeOut) { toast = nil }
             }
@@ -129,7 +154,7 @@ struct NovaRootView: View {
             HStack(spacing: 10) {
                 if player.currentTrack != nil {
                     Button {
-                        showQueue = true
+                        activeSheet = .queue
                         UIImpactFeedbackGenerator(style: .light).impactOccurred()
                     } label: {
                         Image(systemName: "list.bullet")
@@ -142,10 +167,7 @@ struct NovaRootView: View {
                     .accessibilityLabel("Cola de reproducción")
                 }
 
-                Button {
-                    showImporter = true
-                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                } label: {
+                Button(action: openAudioPicker) {
                     Image(systemName: "plus")
                         .font(.system(size: 18, weight: .medium))
                         .foregroundStyle(.white)
@@ -165,9 +187,13 @@ struct NovaRootView: View {
         GeometryReader { proxy in
             VStack(spacing: 0) {
                 Spacer(minLength: 4)
-                AlbumCarousel(tracks: library.tracks, onSelect: { track in
-                    player.play(track, in: library.tracks)
-                })
+                AlbumCarousel(
+                    tracks: library.tracks,
+                    onSelect: { track in
+                        player.play(track, in: library.tracks)
+                    },
+                    onEmptyTap: openAudioPicker
+                )
                 .frame(height: min(proxy.size.height * 0.46, 360))
                 Spacer(minLength: 10)
 
@@ -204,7 +230,7 @@ struct NovaRootView: View {
                         Text("Tu música. Sin límites.")
                             .font(.system(size: 22, weight: .bold, design: .rounded))
                         Text(library.tracks.isEmpty
-                             ? "Importa tus canciones y crea tu propia biblioteca."
+                             ? "Importa canciones o extrae audio de tus videos."
                              : "Toca una portada o reproduce tu biblioteca.")
                             .font(.system(size: 13))
                             .foregroundStyle(.white.opacity(0.65))
@@ -243,16 +269,31 @@ struct NovaRootView: View {
                     .padding(.horizontal, 24)
                     .padding(.top, 22)
                 } else {
-                    Button { showImporter = true } label: {
-                        Label("Importar música", systemImage: "music.note")
-                            .font(.system(size: 15, weight: .semibold))
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 18)
-                            .background(.ultraThinMaterial, in: Capsule())
-                            .overlay(Capsule().stroke(.white.opacity(0.2), lineWidth: 1))
+                    HStack(spacing: 12) {
+                        Button(action: openAudioPicker) {
+                            Label("Desde Archivos", systemImage: "folder.badge.plus")
+                                .font(.system(size: 14, weight: .semibold))
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 17)
+                                .background(.ultraThinMaterial, in: Capsule())
+                                .overlay(Capsule().stroke(.white.opacity(0.2), lineWidth: 1))
+                        }
+                        Button {
+                            withAnimation(.spring(response: 0.45, dampingFraction: 0.82)) {
+                                selectedTab = .downloads
+                            }
+                        } label: {
+                            Label("Más opciones", systemImage: "film.stack")
+                                .font(.system(size: 14, weight: .semibold))
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 17)
+                                .background(Color(red: 0.48, green: 0.30, blue: 0.85).opacity(0.55), in: Capsule())
+                                .overlay(Capsule().stroke(.white.opacity(0.2), lineWidth: 1))
+                        }
                     }
+                    .foregroundStyle(.white)
                     .padding(.horizontal, 24)
-                    .padding(.top, 24)
+                    .padding(.top, 22)
                 }
                 Spacer(minLength: 16)
             }

@@ -9,6 +9,11 @@ extension Notification.Name {
     static let novaTrackStarted = Notification.Name("novaTrackStarted")
 }
 
+struct ToastEvent: Equatable {
+    let id = UUID()
+    let message: String
+}
+
 final class ArtworkCache: @unchecked Sendable {
     static let shared = ArtworkCache()
     private let cache = NSCache<NSString, UIImage>()
@@ -149,12 +154,21 @@ enum LibrarySortOrder: String, CaseIterable, Identifiable {
 final class MusicLibrary: ObservableObject {
     @Published private(set) var tracks: [Track] = []
     @Published private(set) var playlists: [Playlist] = []
-    @Published var importMessage: String?
+    @Published var toastEvent: ToastEvent?
     @Published var isImporting = false
+    @Published var lastImportStatus: String?
 
-    nonisolated static let supportedExtensions: Set<String> = [
-        "mp3", "m4a", "aac", "wav", "flac", "alac", "aiff", "aif", "caf", "mp4"
+    nonisolated static let audioExtensions: Set<String> = [
+        "mp3", "m4a", "aac", "wav", "flac", "alac", "aiff", "aif", "caf"
     ]
+
+    nonisolated static let videoExtensions: Set<String> = [
+        "mp4", "mov", "m4v"
+    ]
+
+    nonisolated static var supportedExtensions: Set<String> {
+        audioExtensions.union(videoExtensions)
+    }
 
     nonisolated static var documentsFolder: URL {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -186,7 +200,12 @@ final class MusicLibrary: ObservableObject {
         migrateLegacyArtworkIfNeeded()
     }
 
-    func importFiles(_ urls: [URL]) async {
+    func notify(_ message: String) {
+        lastImportStatus = message
+        toastEvent = ToastEvent(message: message)
+    }
+
+    func importFiles(_ urls: [URL], customDefaultTitles: [URL: String] = [:]) async {
         guard !urls.isEmpty else { return }
         isImporting = true
         defer { isImporting = false }
@@ -194,26 +213,20 @@ final class MusicLibrary: ObservableObject {
         var imported = 0
         var duplicates = 0
         var skipped = 0
+        var lastError: String?
         var existingHashes = Set(tracks.compactMap(\.contentHash))
 
         for source in urls {
             let hasAccess = source.startAccessingSecurityScopedResource()
             defer { if hasAccess { source.stopAccessingSecurityScopedResource() } }
 
-            let ext = source.pathExtension.lowercased()
-            guard Self.supportedExtensions.contains(ext) else {
-                skipped += 1
-                continue
-            }
-
+            let rawExt = source.pathExtension.lowercased()
+            let tempExt = rawExt.isEmpty ? "tmp" : rawExt
             let tempURL = FileManager.default.temporaryDirectory
-                .appendingPathComponent("\(UUID().uuidString).\(ext)")
+                .appendingPathComponent("\(UUID().uuidString).\(tempExt)")
 
             do {
-                if FileManager.default.fileExists(atPath: tempURL.path) {
-                    try FileManager.default.removeItem(at: tempURL)
-                }
-                try FileManager.default.copyItem(at: source, to: tempURL)
+                try Self.copyWithCoordination(from: source, to: tempURL)
 
                 let hash = Self.sha256Hex(of: tempURL)
                 if let hash, existingHashes.contains(hash) {
@@ -222,61 +235,83 @@ final class MusicLibrary: ObservableObject {
                     continue
                 }
 
-                let filename = "\(UUID().uuidString).\(ext)"
-                let destination = Self.musicFolder.appendingPathComponent(filename)
-                try FileManager.default.moveItem(at: tempURL, to: destination)
+                let tempAsset = AVURLAsset(url: tempURL)
+                let audioTracks = (try? await tempAsset.loadTracks(withMediaType: .audio)) ?? []
+                let videoTracks = (try? await tempAsset.loadTracks(withMediaType: .video)) ?? []
 
-                // Clean up iOS Inbox copies when opened via "Open in Nova"
-                if source.path.contains("/Documents/Inbox/") {
+                guard !audioTracks.isEmpty || Self.audioExtensions.contains(rawExt) else {
+                    try? FileManager.default.removeItem(at: tempURL)
+                    skipped += 1
+                    continue
+                }
+
+                let isVideoContainer = Self.videoExtensions.contains(rawExt) || !videoTracks.isEmpty
+                let finalExt: String
+                let destination: URL
+
+                if isVideoContainer {
+                    finalExt = "m4a"
+                    destination = Self.musicFolder.appendingPathComponent("\(UUID().uuidString).m4a")
+                    let exported = await Self.extractAudioToM4A(from: tempAsset, to: destination)
+                    if !exported {
+                        // Fallback: try keeping original container if it's mp4/m4v playable directly
+                        let fallbackExt = rawExt.isEmpty ? "mp4" : rawExt
+                        let fallbackDest = Self.musicFolder.appendingPathComponent("\(UUID().uuidString).\(fallbackExt)")
+                        try FileManager.default.moveItem(at: tempURL, to: fallbackDest)
+                        if let track = await buildTrack(
+                            at: fallbackDest,
+                            sourceURL: source,
+                            defaultTitle: customDefaultTitles[source],
+                            contentHash: hash,
+                            videoAssetForThumbnail: nil
+                        ) {
+                            tracks.insert(track, at: 0)
+                            if let hash { existingHashes.insert(hash) }
+                            imported += 1
+                        }
+                        continue
+                    } else {
+                        let track = await buildTrack(
+                            at: destination,
+                            sourceURL: source,
+                            defaultTitle: customDefaultTitles[source],
+                            contentHash: hash,
+                            videoAssetForThumbnail: tempAsset
+                        )
+                        try? FileManager.default.removeItem(at: tempURL)
+                        if let track {
+                            tracks.insert(track, at: 0)
+                            if let hash { existingHashes.insert(hash) }
+                            imported += 1
+                        }
+                    }
+                } else {
+                    finalExt = Self.audioExtensions.contains(rawExt) ? rawExt : "m4a"
+                    let filename = "\(UUID().uuidString).\(finalExt)"
+                    destination = Self.musicFolder.appendingPathComponent(filename)
+                    try FileManager.default.moveItem(at: tempURL, to: destination)
+
+                    if let track = await buildTrack(
+                        at: destination,
+                        sourceURL: source,
+                        defaultTitle: customDefaultTitles[source],
+                        contentHash: hash,
+                        videoAssetForThumbnail: nil
+                    ) {
+                        tracks.insert(track, at: 0)
+                        if let hash { existingHashes.insert(hash) }
+                        imported += 1
+                    }
+                }
+
+                // Clean up iOS Inbox or temporary picker copies
+                let tmpPath = FileManager.default.temporaryDirectory.path
+                if source.path.contains("/Documents/Inbox/") || source.path.hasPrefix(tmpPath) {
                     try? FileManager.default.removeItem(at: source)
                 }
-
-                let asset = AVURLAsset(url: destination)
-                let durationValue = try? await asset.load(.duration)
-                let seconds = durationValue?.seconds ?? 0
-                let metadata = (try? await asset.load(.commonMetadata)) ?? []
-
-                func metadataString(_ identifier: AVMetadataIdentifier) async -> String? {
-                    guard let item = AVMetadataItem.metadataItems(
-                        from: metadata, filteredByIdentifier: identifier
-                    ).first else { return nil }
-                    let value = try? await item.load(.stringValue)
-                    let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines)
-                    return (trimmed?.isEmpty == false) ? trimmed : nil
-                }
-
-                let title = await metadataString(.commonIdentifierTitle)
-                    ?? source.deletingPathExtension().lastPathComponent
-                let artist = await metadataString(.commonIdentifierArtist) ?? "Artista desconocido"
-                let album = await metadataString(.commonIdentifierAlbumName) ?? "Álbum desconocido"
-
-                var artworkFilename: String?
-                if let item = AVMetadataItem.metadataItems(
-                    from: metadata, filteredByIdentifier: .commonIdentifierArtwork
-                ).first, let rawData = try? await item.load(.dataValue) {
-                    artworkFilename = Self.saveOptimizedArtwork(from: rawData)
-                }
-
-                let track = Track(
-                    id: UUID(),
-                    filename: filename,
-                    title: title,
-                    artist: artist,
-                    album: album,
-                    duration: seconds.isFinite ? seconds : 0,
-                    artworkFilename: artworkFilename,
-                    artworkData: nil,
-                    isFavorite: false,
-                    dateAdded: Date(),
-                    playCount: 0,
-                    contentHash: hash
-                )
-
-                tracks.insert(track, at: 0)
-                if let hash { existingHashes.insert(hash) }
-                imported += 1
             } catch {
                 try? FileManager.default.removeItem(at: tempURL)
+                lastError = error.localizedDescription
                 skipped += 1
             }
         }
@@ -286,17 +321,71 @@ final class MusicLibrary: ObservableObject {
         }
 
         if imported > 0 && duplicates > 0 {
-            importMessage = "\(imported) añadidas (\(duplicates) duplicadas omitidas)."
+            notify("\(imported) añadidas (\(duplicates) duplicadas omitidas).")
         } else if imported > 0 {
-            importMessage = imported == 1 ? "1 canción añadida a Nova." : "\(imported) canciones añadidas a Nova."
+            notify(imported == 1 ? "1 canción añadida a Nova." : "\(imported) canciones añadidas a Nova.")
         } else if duplicates > 0 {
-            importMessage = duplicates == 1 ? "Esta canción ya está en tu biblioteca." : "Esas canciones ya están en tu biblioteca."
+            notify(duplicates == 1 ? "Esta canción ya está en tu biblioteca." : "Esas canciones ya están en tu biblioteca.")
+        } else if let lastError {
+            notify("No se pudo importar: \(lastError)")
         } else if skipped > 0 {
-            importMessage = "Usa formatos de audio compatibles (MP3, M4A, WAV, FLAC, AAC)."
+            notify("El archivo seleccionado no contiene audio compatible.")
         }
     }
 
-    func scanDocumentsDropFolder() async {
+    private func buildTrack(
+        at destination: URL,
+        sourceURL: URL,
+        defaultTitle: String?,
+        contentHash: String?,
+        videoAssetForThumbnail: AVURLAsset?
+    ) async -> Track? {
+        let asset = AVURLAsset(url: destination)
+        let durationValue = try? await asset.load(.duration)
+        let seconds = durationValue?.seconds ?? 0
+        let metadata = (try? await asset.load(.commonMetadata)) ?? []
+
+        func metadataString(_ identifier: AVMetadataIdentifier) async -> String? {
+            guard let item = AVMetadataItem.metadataItems(
+                from: metadata, filteredByIdentifier: identifier
+            ).first else { return nil }
+            let value = try? await item.load(.stringValue)
+            let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return (trimmed?.isEmpty == false) ? trimmed : nil
+        }
+
+        let fallbackName = defaultTitle ?? sourceURL.deletingPathExtension().lastPathComponent
+        let title = await metadataString(.commonIdentifierTitle)
+            ?? (fallbackName.isEmpty ? "Pista de audio" : fallbackName)
+        let artist = await metadataString(.commonIdentifierArtist) ?? "Artista desconocido"
+        let album = await metadataString(.commonIdentifierAlbumName) ?? "Álbum desconocido"
+
+        var artworkFilename: String?
+        if let item = AVMetadataItem.metadataItems(
+            from: metadata, filteredByIdentifier: .commonIdentifierArtwork
+        ).first, let rawData = try? await item.load(.dataValue) {
+            artworkFilename = Self.saveOptimizedArtwork(from: rawData)
+        } else if let videoAssetForThumbnail {
+            artworkFilename = await Self.generateVideoThumbnail(from: videoAssetForThumbnail)
+        }
+
+        return Track(
+            id: UUID(),
+            filename: destination.lastPathComponent,
+            title: title,
+            artist: artist,
+            album: album,
+            duration: seconds.isFinite ? seconds : 0,
+            artworkFilename: artworkFilename,
+            artworkData: nil,
+            isFavorite: false,
+            dateAdded: Date(),
+            playCount: 0,
+            contentHash: contentHash
+        )
+    }
+
+    func scanDocumentsDropFolder(silentIfEmpty: Bool = true) async {
         let fm = FileManager.default
         guard let items = try? fm.contentsOfDirectory(at: Self.documentsFolder, includingPropertiesForKeys: nil) else {
             return
@@ -304,7 +393,12 @@ final class MusicLibrary: ObservableObject {
         let audioFiles = items.filter {
             !$0.hasDirectoryPath && Self.supportedExtensions.contains($0.pathExtension.lowercased())
         }
-        guard !audioFiles.isEmpty else { return }
+        guard !audioFiles.isEmpty else {
+            if !silentIfEmpty {
+                notify("No hay archivos nuevos en la carpeta Nova de Archivos.")
+            }
+            return
+        }
 
         await importFiles(audioFiles)
         for file in audioFiles {
@@ -437,7 +531,7 @@ final class MusicLibrary: ObservableObject {
                 try? fm.removeItem(at: url)
             }
         }
-        importMessage = "Caché optimizada correctamente."
+        notify("Caché optimizada correctamente.")
     }
 
     private func folderSize(_ url: URL) -> Int64 {
@@ -453,10 +547,55 @@ final class MusicLibrary: ObservableObject {
 
     // MARK: - Helpers & Persistence
 
+    nonisolated private static func copyWithCoordination(from source: URL, to destination: URL) throws {
+        if FileManager.default.fileExists(atPath: destination.path) {
+            try FileManager.default.removeItem(at: destination)
+        }
+        var coordError: NSError?
+        var copyError: Error?
+        let coordinator = NSFileCoordinator()
+        coordinator.coordinate(readingItemAt: source, options: .withoutChanges, error: &coordError) { readableURL in
+            do {
+                try FileManager.default.copyItem(at: readableURL, to: destination)
+            } catch {
+                copyError = error
+            }
+        }
+        if let coordError { throw coordError }
+        if let copyError { throw copyError }
+    }
+
+    private static func extractAudioToM4A(from asset: AVURLAsset, to destination: URL) async -> Bool {
+        if FileManager.default.fileExists(atPath: destination.path) {
+            try? FileManager.default.removeItem(at: destination)
+        }
+        guard let exporter = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetAppleM4A) else {
+            return false
+        }
+        exporter.outputURL = destination
+        exporter.outputFileType = .m4a
+        await exporter.export()
+        return exporter.status == .completed
+    }
+
+    private static func generateVideoThumbnail(from asset: AVURLAsset) async -> String? {
+        let generator = AVAssetImageGenerator(asset: asset)
+        generator.appliesPreferredTrackTransform = true
+        let targetTime = CMTime(seconds: 1, preferredTimescale: 600)
+        if let cgImage = try? await generator.image(at: targetTime).image {
+            let uiImage = UIImage(cgImage: cgImage)
+            if let jpegData = uiImage.jpegData(compressionQuality: 0.85) {
+                return saveOptimizedArtwork(from: jpegData)
+            }
+        }
+        return nil
+    }
+
     nonisolated private static func saveOptimizedArtwork(from data: Data) -> String? {
         guard let image = UIImage(data: data) else { return nil }
         let maxDimension: CGFloat = 900
         let size = image.size
+        guard size.width > 0, size.height > 0 else { return nil }
         let scale = min(1.0, maxDimension / max(size.width, size.height))
         let targetSize = CGSize(width: size.width * scale, height: size.height * scale)
 
