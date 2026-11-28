@@ -7,14 +7,21 @@ on:
 
 jobs:
   build:
-    runs-on: macos-14
-    
+    runs-on: macos-15
+
     steps:
     - uses: actions/checkout@v4
-    
+
+    - name: List available Xcode versions
+      run: ls /Applications | grep Xcode
+
     - name: Select Xcode
-      run: sudo xcode-select -s /Applications/Xcode_15.4.app/Contents/Developer || sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
-    
+      run: |
+        XCODE_PATH=$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | tail -1)
+        echo "Using: $XCODE_PATH"
+        sudo xcode-select -s "$XCODE_PATH/Contents/Developer"
+        xcodebuild -version
+
     - name: Build archive
       run: |
         xcodebuild archive \
@@ -26,19 +33,29 @@ jobs:
           CODE_SIGN_IDENTITY="-" \
           CODE_SIGNING_REQUIRED=NO \
           CODE_SIGNING_ALLOWED=NO \
-          DEVELOPMENT_TEAM="" | xcpretty || true
-    
+          DEVELOPMENT_TEAM="" \
+          -allowProvisioningUpdates 2>&1 || true
+
     - name: Create IPA from archive
       run: |
-        mkdir -p build/Payload
-        cp -r build/NovaMusic.xcarchive/Products/Applications/NovaMusic.app build/Payload/
-        cd build
-        zip -r NovaMusic.ipa Payload
-        ls -la NovaMusic.ipa
-    
+        if [ -d "build/NovaMusic.xcarchive/Products/Applications/NovaMusic.app" ]; then
+          mkdir -p build/Payload
+          cp -r build/NovaMusic.xcarchive/Products/Applications/NovaMusic.app build/Payload/
+          cd build
+          zip -r NovaMusic.ipa Payload
+          echo "✅ IPA created successfully"
+          ls -la NovaMusic.ipa
+        else
+          echo "Archive contents:"
+          find build/NovaMusic.xcarchive -type d -maxdepth 4 2>/dev/null || echo "No archive found"
+          echo "❌ Build failed - checking for .app in alternative locations"
+          find build -name "*.app" -type d 2>/dev/null
+          exit 1
+        fi
+
     - name: Upload IPA artifact
       uses: actions/upload-artifact@v4
       with:
         name: NovaMusic-IPA
         path: build/NovaMusic.ipa
-        retention-days: 30
+        retention-days: 90
